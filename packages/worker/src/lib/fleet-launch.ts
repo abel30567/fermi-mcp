@@ -13,7 +13,7 @@ import {
 	getBox,
 } from './fleet-store.ts'
 import { parseProofContract } from './proof-contract.ts'
-import { type ProvisionOutcome, dispatchProvision } from './provisioner.ts'
+import { COLAB_ROUTES, type ProvisionOutcome, dispatchProvision } from './provisioner.ts'
 import { getSecret } from './secrets-store.ts'
 import { enqueueTask } from './task-store.ts'
 
@@ -75,6 +75,12 @@ export async function launchCloudAgent(env: Env, input: LaunchInput): Promise<La
 	}
 
 	const config = await getFleetConfig(env)
+	// A Colab-only fleet cannot run codex/grok (no cliproxyapi there): refuse up
+	// front instead of creating an agent no box will ever pick up (#99).
+	const route = input.route ?? 'claude'
+	if (config.provider === 'colab' && !input.box_id && !COLAB_ROUTES.has(route)) {
+		return { ok: false, error: 'colab_route_unsupported', route, supported: [...COLAB_ROUTES] }
+	}
 	const sizing = resolveInstanceType(config, input.instance_type)
 	if (!sizing.ok) return { ok: false, error: sizing.error, allowed: sizing.allowed }
 	if (input.box_id) {

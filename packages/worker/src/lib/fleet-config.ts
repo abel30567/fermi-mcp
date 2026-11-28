@@ -8,7 +8,14 @@ import {
 } from './harness-pin.ts'
 import { REF_RE, RUNNER_ENTRY, manifestError, runnerUrl } from './runner-pin.ts'
 
+export const FLEET_PROVIDERS = ['aws', 'colab', 'colab-with-aws-fallback'] as const
+export type FleetProvider = (typeof FLEET_PROVIDERS)[number]
+
 export interface FleetConfig {
+	/** Where new boxes run (fermi-mcp#99); `colab-with-aws-fallback` uses EC2 when Colab is full. */
+	provider: FleetProvider
+	/** Colab boxes allowed at once, at or below the account's own assignment limit. */
+	colab_max_concurrent: number
 	region: string
 	monthly_budget_usd: number
 	max_concurrent: number
@@ -33,6 +40,8 @@ export interface FleetConfig {
 }
 
 const DEFAULTS: FleetConfig = {
+	provider: 'aws',
+	colab_max_concurrent: 2,
 	region: 'us-east-1',
 	monthly_budget_usd: 50,
 	max_concurrent: 5,
@@ -97,6 +106,8 @@ export type FleetConfigPatch = Partial<
 		| 'default_ttl_seconds'
 		| 'claude_model'
 		| 'antigravity_model'
+		| 'provider'
+		| 'colab_max_concurrent'
 	>
 >
 
@@ -125,7 +136,13 @@ export function validateFleetConfigPatch(
 					return { ok: false, error: 'allowed_instance_types must be a non-empty string array' }
 				patch.allowed_instance_types = v as string[]
 				break
+			case 'provider':
+				if (!FLEET_PROVIDERS.includes(v as FleetProvider))
+					return { ok: false, error: `provider must be one of ${FLEET_PROVIDERS.join(', ')}` }
+				patch.provider = v as FleetProvider
+				break
 			case 'max_concurrent':
+			case 'colab_max_concurrent':
 			case 'default_ttl_seconds':
 				if (!isPosInt(v)) return { ok: false, error: `${key} must be a positive integer` }
 				patch[key] = v

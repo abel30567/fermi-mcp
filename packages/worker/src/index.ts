@@ -269,8 +269,14 @@ const defaultHandler = {
 			const token = env.FERMI_BEARER_TOKEN
 			if (!token || !timingSafeEqual(auth, `Bearer ${token}`))
 				return new Response('Unauthorized', { status: 401 })
-			const { getCloudAgent, listBoxes, listCloudAgents, routeHealth, withBoxHeartbeat } =
-				await import('./lib/fleet-store.ts')
+			const {
+				activeBoxCounts,
+				getCloudAgent,
+				listBoxes,
+				listCloudAgents,
+				routeHealth,
+				withBoxHeartbeat,
+			} = await import('./lib/fleet-store.ts')
 			const { listTasks } = await import('./lib/task-store.ts')
 			const id = url.searchParams.get('id')
 			if (id) {
@@ -291,6 +297,8 @@ const defaultHandler = {
 				ok: true,
 				agents,
 				boxes: await listBoxes(env.FERMI_DB, { limit: 50 }),
+				// Live boxes per provider (#99), e.g. how a fallback swarm split.
+				providers: await activeBoxCounts(env.FERMI_DB),
 				// Per-route API health (#47): `unavailable` when the last N ended agents
 				// on a route all failed with the same harness api_error status.
 				// Alternate Claude accounts appear as `claude:<account>`.

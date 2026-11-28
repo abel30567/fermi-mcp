@@ -1,6 +1,6 @@
 export interface BoxRow {
 	box_id: string
-	provider: 'aws' | 'cloudflare' | 'private'
+	provider: 'aws' | 'cloudflare' | 'private' | 'colab'
 	status: 'provisioning' | 'online' | 'offline' | 'destroyed'
 	instance_ref: string | null
 	mcp_url: string | null
@@ -152,6 +152,16 @@ export async function scrubBoxToken(db: D1Database, boxId: string): Promise<void
 
 export async function getBox(db: D1Database, boxId: string): Promise<BoxRow | null> {
 	return await db.prepare('SELECT * FROM boxes WHERE box_id = ?1').bind(boxId).first<BoxRow>()
+}
+
+/** Live (not destroyed) boxes per provider: fleet status, and the Colab cap (#99). */
+export async function activeBoxCounts(db: D1Database): Promise<Record<string, number>> {
+	const { results } = await db
+		.prepare(
+			"SELECT provider, COUNT(*) AS n FROM boxes WHERE status != 'destroyed' GROUP BY provider",
+		)
+		.all<{ provider: string; n: number }>()
+	return Object.fromEntries(results.map((r) => [r.provider, r.n]))
 }
 
 /** Reaper-scope queries: UNBOUNDED and status-filtered. The 2026-09-06 review

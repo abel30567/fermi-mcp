@@ -5,6 +5,7 @@ import {
 	listFleetInstances,
 	terminateInstances,
 } from '../lib/aws-ec2.ts'
+import { colabAccessToken, getColabCreds, isRuntimeGone, unassignRuntime } from '../lib/colab.ts'
 import { type FleetConfig, accruedCostUsd, getFleetConfig } from '../lib/fleet-config.ts'
 import type { BoxRow, CloudAgentRow } from '../lib/fleet-store.ts'
 import {
@@ -157,6 +158,22 @@ export async function handleFleetReaper(env: Env): Promise<void> {
 		}
 	}
 
+	// Colab boxes (#99): unassign, then confirm against the assignment list.
+	// No orphan sweep here: the account's own interactive Colab sessions share
+	// that list and carry no fleet tag, so only endpoints a box row names are touched.
+	const colabBoxes = plan.terminate_boxes
+		.map((id) => boxById.get(id))
+		.filter((b): b is BoxRow => !!b && b.provider === 'colab' && !!b.instance_ref)
+	let colabToken: string | null = null
+	if (colabBoxes.length > 0) {
+		const colabCreds = await getColabCreds(env)
+		const access = colabCreds ? await colabAccessToken(colabCreds) : null
+		if (access?.ok) {
+			colabToken = access.token
+			for (const b of colabBoxes) await unassignRuntime(colabToken, b.instance_ref as string)
+		}
+	}
+
 	// Only mark a box destroyed once its instance is confirmed gone — otherwise
 	// we'd revoke the token while EC2 keeps billing, and destroyed rows drop out
 	// of the next tick so terminate would never retry (#37). Unconfirmed boxes
@@ -167,6 +184,10 @@ export async function handleFleetReaper(env: Env): Promise<void> {
 		if (creds && box?.provider === 'aws' && box.instance_ref) {
 			const chk = await isInstanceTerminated(creds, config.region, box.instance_ref)
 			confirmed = chk.confirmed
+		}
+		if (box?.provider === 'colab' && box.instance_ref) {
+			// Without a token nothing was unassigned, so nothing is confirmed.
+			confirmed = colabToken ? (await isRuntimeGone(colabToken, box.instance_ref)).confirmed : false
 		}
 		if (confirmed) {
 			await updateBox(env.FERMI_DB, boxId, { status: 'destroyed', destroyedAt: now })
