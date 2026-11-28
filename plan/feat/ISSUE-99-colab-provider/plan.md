@@ -76,3 +76,9 @@ Branch `feat/ISSUE-99-colab-provider` (fermi-mcp), plus fermi-daemon DMN-70 for 
 - F3: 18 new tests in `test/colab.test.ts`, one per missing row; each fails with its behaviour mutated.
 - Residual: if the `instance_ref` UPDATE right after a successful assign throws (D1 outage), the runtime has a row
   without its endpoint. Same class as the BR100 note on a double D1/Colab failure.
+
+## Findings log (V100 @ 1975924)
+- F1: `packages/worker/test/migration-0029.test.ts` applies 0001-0028, seeds 3 boxes (aws online, cloudflare offline,
+  private destroyed with a quoted meta) and 3 agents (two box FKs, one NULL), applies 0029 via `applyD1Migrations`,
+  and checks rows unchanged, `foreign_key_check` empty, the index kept, `colab` accepted, `gcp` rejected, orphan FK rejected.
+  Fails when 0029 drops the INSERT ... SELECT, drops `defer_foreign_keys`, uses copy+rename, skips a row, or loses `meta`.
