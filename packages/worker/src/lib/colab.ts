@@ -121,7 +121,7 @@ function proxyFrom(body: Record<string, unknown>): RuntimeProxy | null {
 export async function assignRuntime(
 	accessToken: string,
 	opts: { notebookHash: string; highMem?: boolean },
-): Promise<({ ok: true } & ColabAssignment) | { ok: false; error: string }> {
+): Promise<({ ok: true } & ColabAssignment) | { ok: false; error: string; endpoint?: string }> {
 	const params: Record<string, string> = { nbh: opts.notebookHash }
 	if (opts.highMem) params.shape = 'hm'
 	const pre = await tun(accessToken, 'assign', { params })
@@ -133,9 +133,10 @@ export async function assignRuntime(
 		if (!post.ok) return { ok: false, error: tunError(post.status) }
 		body = post.body
 	}
+	if (typeof body.endpoint !== 'string') return { ok: false, error: 'colab_bad_assign_response' }
 	const proxy = proxyFrom(body)
-	if (typeof body.endpoint !== 'string' || !proxy)
-		return { ok: false, error: 'colab_bad_assign_response' }
+	// The runtime exists without a usable proxy: hand the endpoint back so the caller releases it.
+	if (!proxy) return { ok: false, error: 'colab_bad_assign_response', endpoint: body.endpoint }
 	return { ok: true, endpoint: body.endpoint, proxy }
 }
 
@@ -173,6 +174,16 @@ export async function isRuntimeGone(
 	const list = await listAssignments(accessToken)
 	if (!list.ok) return { confirmed: false, error: list.error }
 	return { confirmed: !list.endpoints.includes(endpoint) }
+}
+
+/** Unassign, then confirm against the assignment list: `confirmed` only once Colab no longer lists it. */
+export async function releaseRuntime(
+	accessToken: string,
+	endpoint: string,
+): Promise<{ confirmed: boolean; error?: string }> {
+	const un = await unassignRuntime(accessToken, endpoint)
+	if (!un.ok) return { confirmed: false, error: un.error }
+	return isRuntimeGone(accessToken, endpoint)
 }
 
 /** The slice of a WebSocket that bootstrapRuntime uses; injectable for tests. */

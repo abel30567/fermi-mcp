@@ -67,3 +67,12 @@ Branch `feat/ISSUE-99-colab-provider` (fermi-mcp), plus fermi-daemon DMN-70 for 
 - Open questions: one test runtime's container was recreated about 6 min into its first boot, while broken exec
   probes were hitting it. Not reproduced on a second runtime. The idle limit is unverified past ~20 min without client contact.
 - Follow-ups: store the `COLAB_OAUTH` secret, re-pin the runner once the daemon change merges, then do a first real launch with `provider: colab`.
+
+## Findings log (V100 @ 6ca04e5)
+- F1: colab box row is now registered before the assign (a register failure assigns nothing; a failed assign with no
+  runtime deletes the row so the 412 fallback reuses the id). Boot-failure release and `dispatchTeardown` unassign
+  and then confirm via `releaseRuntime`; unconfirmed leaves the box `offline` for the reaper to retry.
+- F2: `assignRuntime` returns the endpoint of a proxy-less body; `provisionColab` records it and releases it.
+- F3: 18 new tests in `test/colab.test.ts`, one per missing row; each fails with its behaviour mutated.
+- Residual: if the `instance_ref` UPDATE right after a successful assign throws (D1 outage), the runtime has a row
+  without its endpoint. Same class as the BR100 note on a double D1/Colab failure.

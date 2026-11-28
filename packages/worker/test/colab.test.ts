@@ -20,6 +20,7 @@ import { putSecret } from '../src/lib/secrets-store.ts'
 import { clearFleet, clearSecrets, setupFleetSchema, setupSecretsSchema } from './setup-d1.ts'
 
 const ACCESS = 'ya29.access-token'
+const REFRESH = 'refresh-token-secret'
 const PROXY = { url: 'https://8080-m-s-1.colab.dev', token: 'proxy-token' }
 
 type Reply = { status: number; body: string }
@@ -31,6 +32,15 @@ class FakeColab {
 	kernelStatus = 201
 	listStatus = 200
 	unassignKeeps = false
+	/** POST assign answers 500 (GET still hands out the XSRF token). */
+	assignPostStatus = 200
+	/** GET assign returns an existing assignment for the notebook hash. */
+	existing = false
+	/** POST assign returns an endpoint but no runtimeProxyInfo. */
+	noProxy = false
+	/** Serve /tun/m/* bodies without the XSSI prefix. */
+	rawJson = false
+	tokenStatus = 200
 	calls: { method: string; url: string; headers: Record<string, string> }[] = []
 	private n = 0
 
@@ -39,12 +49,16 @@ class FakeColab {
 		this.calls.push({ method, url: url.toString(), headers })
 		const xssi = (body: unknown, status = 200) => ({
 			status,
-			body: `)]}'\n${JSON.stringify(body)}`,
+			body: `${this.rawJson ? '' : ")]}'\n"}${JSON.stringify(body)}`,
 		})
+		// Error bodies echo credentials, so a test can prove they never reach a result.
+		const leaky = (status: number) => ({ status, body: `denied ${ACCESS} ${REFRESH}` })
 		const json = (body: unknown, status = 200) => ({ status, body: JSON.stringify(body) })
 		const empty = (status: number) => ({ status, body: '' })
-		if (url.hostname === 'oauth2.googleapis.com')
+		if (url.hostname === 'oauth2.googleapis.com') {
+			if (this.tokenStatus !== 200) return leaky(this.tokenStatus)
 			return json({ access_token: ACCESS, expires_in: 3599 })
+		}
 		if (url.hostname.endsWith('amazonaws.com'))
 			return { status: 200, body: '<instanceId>i-fallback</instanceId>' }
 		if (url.hostname === PROXY.url.slice(8)) {
@@ -54,7 +68,9 @@ class FakeColab {
 		}
 		const path = url.pathname.replace('/tun/m/', '')
 		if (path === 'assign') {
-			if (this.assignStatus !== 200) return empty(this.assignStatus)
+			if (this.assignStatus !== 200) return leaky(this.assignStatus)
+			if (method === 'GET' && this.existing)
+				return xssi({ endpoint: 'm-s-old', runtimeProxyInfo: { ...PROXY } })
 			if (method === 'GET')
 				return xssi({
 					acc: 'NONE',
@@ -62,8 +78,10 @@ class FakeColab {
 					token: 'xsrf-1',
 					variant: 'DEFAULT',
 				})
+			if (this.assignPostStatus !== 200) return leaky(this.assignPostStatus)
 			const endpoint = `m-s-${++this.n}`
 			this.assignments.set(endpoint, { nbh: url.searchParams.get('nbh') ?? '' })
+			if (this.noProxy) return xssi({ endpoint, accelerator: 'NONE' })
 			return xssi({
 				endpoint,
 				accelerator: 'NONE',
@@ -133,13 +151,13 @@ async function useColab(config: Record<string, unknown> = {}) {
 		{
 			name: COLAB_OAUTH_SECRET,
 			scope: 'app',
-			value: JSON.stringify({ client_id: 'cid', client_secret: 'cs', refresh_token: 'rt' }),
+			value: JSON.stringify({ client_id: 'cid', client_secret: 'cs', refresh_token: REFRESH }),
 		},
 		env,
 	)
 }
 
-async function newAgent(id: string, route: 'claude' | 'antigravity' | 'codex' = 'claude') {
+async function newAgent(id: string, route: 'claude' | 'antigravity' | 'codex' | 'grok' = 'claude') {
 	return createCloudAgent(env.FERMI_DB, {
 		id,
 		queue: `agent:${id}`,
@@ -222,6 +240,83 @@ describe('colab client', () => {
 			ok: false,
 			error: 'colab_too_many_assignments',
 		})
+	})
+
+	it('reuses an existing assignment from the GET without a POST', async () => {
+		fake.existing = true
+		expect(await assignRuntime(ACCESS, { notebookHash: 'n' })).toEqual({
+			ok: true,
+			endpoint: 'm-s-old',
+			proxy: PROXY,
+		})
+		const tun = fake.calls.filter((c) => c.url.includes('/tun/m/assign'))
+		expect(tun.map((c) => c.method)).toEqual(['GET'])
+	})
+
+	it('maps an assign 5xx to its status without the access token', async () => {
+		fake.assignStatus = 503
+		const pre = await assignRuntime(ACCESS, { notebookHash: 'n' })
+		fake.assignStatus = 200
+		fake.assignPostStatus = 500
+		const post = await assignRuntime(ACCESS, { notebookHash: 'n' })
+		expect([pre, post]).toEqual([
+			{ ok: false, error: 'colab_http_503' },
+			{ ok: false, error: 'colab_http_500' },
+		])
+		expect(JSON.stringify([pre, post])).not.toContain(ACCESS)
+	})
+
+	it('parses a body without the XSSI prefix', async () => {
+		fake.rawJson = true
+		expect(await assignRuntime(ACCESS, { notebookHash: 'n' })).toMatchObject({
+			ok: true,
+			endpoint: 'm-s-1',
+			proxy: PROXY,
+		})
+	})
+
+	it('hands back the endpoint of an assign body without runtimeProxyInfo', async () => {
+		fake.noProxy = true
+		expect(await assignRuntime(ACCESS, { notebookHash: 'n' })).toEqual({
+			ok: false,
+			error: 'colab_bad_assign_response',
+			endpoint: 'm-s-1',
+		})
+	})
+
+	it('surfaces a token refresh failure without the refresh token', async () => {
+		fake.tokenStatus = 401
+		const res = await colabAccessToken({
+			client_id: 'c',
+			client_secret: 's',
+			refresh_token: REFRESH,
+		})
+		expect(res).toEqual({ ok: false, error: 'google_token_http_401' })
+		expect(JSON.stringify(res)).not.toContain(REFRESH)
+	})
+
+	it('maps a failed WebSocket upgrade without the thrown text', async () => {
+		const thrower = (message: string) => async () => {
+			throw new Error(message)
+		}
+		const upgrade = await bootstrapRuntime(PROXY, 'echo hi', {
+			openSocket: thrower(`colab_ws_upgrade_502 ${PROXY.token}`),
+		})
+		const generic = await bootstrapRuntime(PROXY, 'echo hi', {
+			openSocket: thrower(`boom ${PROXY.token}`),
+		})
+		expect([upgrade, generic]).toEqual([
+			{ ok: false, error: 'colab_ws_upgrade_502' },
+			{ ok: false, error: 'colab_ws_failed' },
+		])
+		expect(JSON.stringify([upgrade, generic])).not.toContain(PROXY.token)
+	})
+
+	it('times out when no execute_reply arrives', async () => {
+		const silent: SocketLike = { send() {}, close() {}, addEventListener() {} }
+		expect(
+			await bootstrapRuntime(PROXY, 'echo hi', { openSocket: async () => silent, timeoutMs: 30 }),
+		).toEqual({ ok: false, error: 'colab_exec_timeout' })
 	})
 
 	it('unassigns with the XSRF token and confirms against the assignment list', async () => {
@@ -432,6 +527,163 @@ describe('colab provisioning', () => {
 	})
 })
 
+describe('colab provisioning edge cases', () => {
+	async function awsFallback(config: Record<string, unknown> = {}) {
+		await useColab({ provider: 'colab-with-aws-fallback', default_env: 'base', ...config })
+		await env.FERMI_KV.put('cloudenv:base', JSON.stringify({ image_ref: 'ami-1' }))
+		await putSecret({ name: 'AWS_ACCESS_KEY_ID', scope: 'app', value: 'AKIA' }, env)
+		await putSecret({ name: 'AWS_SECRET_ACCESS_KEY', scope: 'app', value: 'sk' }, env)
+	}
+	const assignCalls = () => fake.calls.filter((c) => c.url.includes('/tun/m/assign')).length
+	const unassignPosts = () =>
+		fake.calls.filter((c) => c.method === 'POST' && c.url.includes('/tun/m/unassign/')).length
+	const backdate = (boxId: string) =>
+		env.FERMI_DB.prepare('UPDATE boxes SET created_at = ?1 WHERE box_id = ?2')
+			.bind(Date.now() - 60 * 60_000, boxId)
+			.run()
+
+	it('treats a malformed or incomplete COLAB_OAUTH as missing credentials', async () => {
+		for (const value of ['not-json cs-secret', JSON.stringify({ client_id: 'cid-secret' })]) {
+			await useColab()
+			await putSecret({ name: COLAB_OAUTH_SECRET, scope: 'app', value }, env)
+			const out = await dispatchProvision(env, await newAgent(`ca_bad${value.length}`))
+			expect(out).toEqual({
+				dispatched: false,
+				reason: 'colab_credentials_missing',
+				provider: 'colab',
+			})
+			expect(JSON.stringify(out)).not.toMatch(/secret/)
+		}
+		expect(fake.calls).toHaveLength(0)
+	})
+
+	it('fails a token refresh non-200 without the refresh token and leaves no box row', async () => {
+		await useColab()
+		fake.tokenStatus = 401
+		const out = await dispatchProvision(env, await newAgent('ca_tok'))
+		expect(out).toEqual({ dispatched: false, reason: 'google_token_http_401', provider: 'colab' })
+		expect(JSON.stringify(out)).not.toContain(REFRESH)
+		expect(await getBox(env.FERMI_DB, 'box-tok')).toBeNull()
+	})
+
+	it('rejects the grok route at launch on a colab-only fleet', async () => {
+		await useColab()
+		expect(
+			await launchCloudAgent(env, { prompt: 'p', proof_contract: PROOF, route: 'grok' }),
+		).toEqual({
+			ok: false,
+			error: 'colab_route_unsupported',
+			route: 'grok',
+			supported: ['claude', 'antigravity'],
+		})
+	})
+
+	for (const route of ['codex', 'grok'] as const)
+		it(`sends the ${route} route to EC2 in fallback mode without calling Colab`, async () => {
+			await awsFallback()
+			const out = await dispatchProvision(env, await newAgent(`ca_fb${route}`, route), {
+				openSocket: fakeSocket().open,
+			})
+			expect(out).toMatchObject({ dispatched: true, provider: 'aws', instance_ref: 'i-fallback' })
+			expect(assignCalls()).toBe(0)
+		})
+
+	it('sends a launch over the local colab cap to EC2 in fallback mode', async () => {
+		await awsFallback({ colab_max_concurrent: 1 })
+		await registerBox(env.FERMI_DB, { boxId: 'box-busy', provider: 'colab', instanceRef: 'm-s-0' })
+		const out = await dispatchProvision(env, await newAgent('ca_fbcap'), {
+			openSocket: fakeSocket().open,
+		})
+		expect(out).toMatchObject({ dispatched: true, provider: 'aws', box_id: 'box-fbcap' })
+		expect(assignCalls()).toBe(0)
+		expect(await getBox(env.FERMI_DB, 'box-fbcap')).toMatchObject({
+			provider: 'aws',
+			status: 'provisioning',
+		})
+	})
+
+	it('unassigns the endpoint of a proxy-less assign before returning the error (F2)', async () => {
+		await useColab()
+		fake.noProxy = true
+		const out = await dispatchProvision(env, await newAgent('ca_noproxy'), {
+			openSocket: fakeSocket().open,
+		})
+		expect(out).toEqual({
+			dispatched: false,
+			reason: 'colab_bad_assign_response',
+			provider: 'colab',
+			box_id: 'box-noproxy',
+		})
+		expect(unassignPosts()).toBe(1)
+		expect(fake.assignments.size).toBe(0)
+		expect(await getBox(env.FERMI_DB, 'box-noproxy')).toMatchObject({
+			instance_ref: 'm-s-1',
+			status: 'destroyed',
+		})
+	})
+
+	it('fails a box register before assigning any runtime (F1)', async () => {
+		await useColab()
+		// A leftover row for the same box id makes the INSERT fail.
+		await registerBox(env.FERMI_DB, { boxId: 'box-dup', provider: 'colab' })
+		await env.FERMI_DB.prepare(
+			"UPDATE boxes SET status = 'destroyed' WHERE box_id = 'box-dup'",
+		).run()
+		const out = await dispatchProvision(env, await newAgent('ca_dup'), {
+			openSocket: fakeSocket().open,
+		})
+		expect(out).toEqual({ dispatched: false, reason: 'box_register_failed', provider: 'colab' })
+		expect(assignCalls()).toBe(0)
+	})
+
+	it('keeps a failed boot offline until the reaper confirms the unassign (F1)', async () => {
+		await useColab()
+		fake.unassignKeeps = true
+		const out = await dispatchProvision(env, await newAgent('ca_bootkeep'), {
+			openSocket: fakeSocket('error').open,
+		})
+		expect(out).toMatchObject({ dispatched: false, reason: 'colab_exec_OSError' })
+		expect(fake.assignments.has('m-s-1')).toBe(true)
+		expect((await getBox(env.FERMI_DB, 'box-bootkeep'))?.status).toBe('offline')
+
+		fake.unassignKeeps = false
+		await backdate('box-bootkeep')
+		await handleFleetReaper(env)
+		expect(unassignPosts()).toBe(2)
+		expect(fake.assignments.size).toBe(0)
+		expect((await getBox(env.FERMI_DB, 'box-bootkeep'))?.status).toBe('destroyed')
+	})
+
+	it('keeps a torn-down box out of destroyed until the reaper confirms the unassign (F1)', async () => {
+		await useColab()
+		fake.unassignKeeps = true
+		fake.assignments.set('m-s-7', { nbh: 'n' })
+		await registerBox(env.FERMI_DB, { boxId: 'box-tdk', provider: 'colab', instanceRef: 'm-s-7' })
+		await newAgent('ca_tdk')
+		// As cloud_agent_destroy does: agent and box destroyed before the teardown.
+		await env.FERMI_DB.prepare(
+			"UPDATE cloud_agents SET box_id = 'box-tdk', status = 'destroyed' WHERE id = 'ca_tdk'",
+		).run()
+		await env.FERMI_DB.prepare(
+			"UPDATE boxes SET status = 'destroyed' WHERE box_id = 'box-tdk'",
+		).run()
+		const agent = await getCloudAgent(env.FERMI_DB, 'ca_tdk')
+		const out = await dispatchTeardown(env, agent as NonNullable<typeof agent>)
+		expect(out).toEqual({
+			dispatched: false,
+			reason: 'colab_unassign_unconfirmed',
+			box_id: 'box-tdk',
+		})
+		expect((await getBox(env.FERMI_DB, 'box-tdk'))?.status).toBe('offline')
+
+		fake.unassignKeeps = false
+		await handleFleetReaper(env)
+		expect(unassignPosts()).toBe(2)
+		expect(fake.assignments.has('m-s-7')).toBe(false)
+		expect((await getBox(env.FERMI_DB, 'box-tdk'))?.status).toBe('destroyed')
+	})
+})
+
 describe('colab reaping', () => {
 	async function staleColabBox(id: string, endpoint: string) {
 		fake.assignments.set(endpoint, { nbh: 'n' })
@@ -456,6 +708,17 @@ describe('colab reaping', () => {
 		await staleColabBox('box-r2', 'm-s-r2')
 		await handleFleetReaper(env)
 		expect((await getBox(env.FERMI_DB, 'box-r2'))?.status).toBe('offline')
+	})
+
+	it('without Colab credentials, unassigns nothing and keeps the box live', async () => {
+		await useColab()
+		fake.assignments.set('m-s-human', { nbh: 'n' })
+		await staleColabBox('box-r4', 'm-s-r4')
+		await clearSecrets()
+		await handleFleetReaper(env)
+		expect(fake.calls.some((c) => c.url.includes('/tun/m/unassign/'))).toBe(false)
+		expect((await getBox(env.FERMI_DB, 'box-r4'))?.status).toBe('offline')
+		expect([...fake.assignments.keys()].sort()).toEqual(['m-s-human', 'm-s-r4'])
 	})
 
 	it('never touches Colab runtimes no box row names (interactive sessions)', async () => {

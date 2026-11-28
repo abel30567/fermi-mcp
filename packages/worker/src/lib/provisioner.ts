@@ -7,7 +7,7 @@ import {
 	colabAccessToken,
 	getColabCreds,
 	notebookHash,
-	unassignRuntime,
+	releaseRuntime,
 } from './colab.ts'
 import { type FleetConfig, getFleetConfig, monthSpendUsd } from './fleet-config.ts'
 import type { CloudAgentRow } from './fleet-store.ts'
@@ -274,10 +274,10 @@ async function provisionAws(
 }
 
 /**
- * Colab path (fermi-mcp#99). The runtime is assigned before the box row is
- * written, so a 412 leaves no row behind and the AWS fallback can reuse the
- * box id. Once assigned, any failure unassigns it; when that fails too, the
- * row keeps the endpoint and the provision-grace reaper releases it.
+ * Colab path (fermi-mcp#99). The box row is written before the assign, so every
+ * assigned runtime has a row the reaper can retry. A failed assign that created
+ * no runtime deletes the row again, so a 412 leaves the box id free for the AWS
+ * fallback. A release that Colab does not confirm leaves the box `offline`.
  */
 async function provisionColab(
 	env: Env,
@@ -300,39 +300,62 @@ async function provisionColab(
 	const access = await colabAccessToken(creds)
 	if (!access.ok) return fail(access.error)
 
-	const assigned = await assignRuntime(access.token, {
-		notebookHash: notebookHash(crypto.randomUUID()),
-	})
-	if (!assigned.ok) return fail(assigned.error)
-
 	const id = newBoxIdentity(agent, config)
-	const release = async () => {
-		const un = await unassignRuntime(access.token, assigned.endpoint)
-		if (un.ok)
-			await updateBox(env.FERMI_DB, id.boxId, { status: 'destroyed', destroyedAt: Date.now() })
-	}
 	try {
 		await registerBox(env.FERMI_DB, {
 			boxId: id.boxId,
 			provider: 'colab',
-			instanceRef: assigned.endpoint,
 			meta: { agent_id: agent.id, token_hash: await sha256Hex(id.boxSecret) },
 		})
 	} catch {
-		await unassignRuntime(access.token, assigned.endpoint)
 		return fail('box_register_failed')
 	}
+	const release = async (endpoint: string) => {
+		const gone = await releaseRuntime(access.token, endpoint)
+		await updateBox(
+			env.FERMI_DB,
+			id.boxId,
+			gone.confirmed ? { status: 'destroyed', destroyedAt: Date.now() } : { status: 'offline' },
+		)
+	}
+
+	const assigned = await assignRuntime(access.token, {
+		notebookHash: notebookHash(crypto.randomUUID()),
+	})
+	if (!assigned.ok) {
+		if (assigned.endpoint) {
+			await updateBox(env.FERMI_DB, id.boxId, { instanceRef: assigned.endpoint })
+			await release(assigned.endpoint)
+			return fail(assigned.error, id.boxId)
+		}
+		await env.FERMI_DB.prepare('DELETE FROM boxes WHERE box_id = ?1').bind(id.boxId).run()
+		return fail(assigned.error)
+	}
+	await updateBox(env.FERMI_DB, id.boxId, { instanceRef: assigned.endpoint })
+
 	const boot = await bootstrapRuntime(
 		assigned.proxy,
 		colabBootScript(bootOpts(agent, config, runnerPin, id)),
 		{ openSocket },
 	)
 	if (!boot.ok) {
-		await release()
+		await release(assigned.endpoint)
 		return fail(boot.error ?? 'colab_bootstrap_failed', id.boxId)
 	}
 	await updateCloudAgent(env.FERMI_DB, agent.id, { boxId: id.boxId, startedAt: Date.now() })
 	return { dispatched: true, box_id: id.boxId, instance_ref: assigned.endpoint, provider: 'colab' }
+}
+
+/** Release a Colab box's runtime: confirmed only once Colab no longer lists it. */
+async function releaseColabBox(
+	env: Env,
+	endpoint: string,
+): Promise<{ confirmed: boolean; error?: string }> {
+	const creds = await getColabCreds(env)
+	if (!creds) return { confirmed: false, error: 'colab_credentials_missing' }
+	const access = await colabAccessToken(creds)
+	if (!access.ok) return { confirmed: false, error: access.error }
+	return releaseRuntime(access.token, endpoint)
 }
 
 export async function dispatchTeardown(env: Env, agent: CloudAgentRow): Promise<ProvisionOutcome> {
@@ -345,13 +368,17 @@ export async function dispatchTeardown(env: Env, agent: CloudAgentRow): Promise<
 		return { dispatched: false, reason: 'no_compute_attached', box_id: box.box_id }
 	}
 	if (box.provider === 'colab') {
-		const creds = await getColabCreds(env)
-		if (!creds)
-			return { dispatched: false, reason: 'colab_credentials_missing', box_id: box.box_id }
-		const access = await colabAccessToken(creds)
-		if (!access.ok) return { dispatched: false, reason: access.error, box_id: box.box_id }
-		const result = await unassignRuntime(access.token, box.instance_ref)
-		if (!result.ok) return { dispatched: false, reason: result.error, box_id: box.box_id }
+		const gone = await releaseColabBox(env, box.instance_ref)
+		if (!gone.confirmed) {
+			// Back into the reaper's live set (destroyed rows drop out of it) so the
+			// next tick unassigns again. A scrubbed token hash stays revoked.
+			await updateBox(env.FERMI_DB, box.box_id, { status: 'offline' })
+			return {
+				dispatched: false,
+				reason: gone.error ?? 'colab_unassign_unconfirmed',
+				box_id: box.box_id,
+			}
+		}
 	} else {
 		const config = await getFleetConfig(env)
 		const creds = await getAwsCreds(env)
