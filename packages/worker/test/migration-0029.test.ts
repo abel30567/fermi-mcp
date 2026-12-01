@@ -69,11 +69,15 @@ describe('migration 0029 on a populated database', () => {
 		expect(results).toEqual([])
 	})
 
-	it('keeps the boxes_status index', async () => {
-		const row = await env.FERMI_DB.prepare(
+	it('keeps the boxes_status index and adds cloud_agents_box_id for FK checks', async () => {
+		const boxIdx = await env.FERMI_DB.prepare(
 			"SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = 'boxes_status'",
 		).first<{ tbl_name: string }>()
-		expect(row?.tbl_name).toBe('boxes')
+		expect(boxIdx?.tbl_name).toBe('boxes')
+		const fkIdx = await env.FERMI_DB.prepare(
+			"SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = 'cloud_agents_box_id'",
+		).first<{ tbl_name: string }>()
+		expect(fkIdx?.tbl_name).toBe('cloud_agents')
 	})
 
 	it("accepts provider 'colab'", async () => {

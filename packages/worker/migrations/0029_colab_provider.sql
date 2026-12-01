@@ -3,7 +3,12 @@
 -- index. cloud_agents.box_id references boxes, so FK checks are deferred to
 -- commit, and the rows are re-inserted into the table named `boxes` itself:
 -- that clears the violations the DROP raised (a renamed copy would not).
+-- Index cloud_agents(box_id) first so DROP TABLE boxes and INSERT INTO boxes
+-- do O(log N) FK lookups instead of O(N^2) full table scans of cloud_agents
+-- (which exceeds D1's CPU limit [code 7429] on populated databases).
 PRAGMA defer_foreign_keys = on;
+
+CREATE INDEX IF NOT EXISTS cloud_agents_box_id ON cloud_agents(box_id);
 
 CREATE TABLE boxes_copy AS SELECT * FROM boxes;
 
