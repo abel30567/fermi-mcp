@@ -232,7 +232,9 @@ export function defineTool<T extends Record<string, z.ZodType>>(agent: FermiMCP,
 						text: JSON.stringify({
 							status: 'pending_approval',
 							token: result.token,
-							prompt: `Tool "${def.name}" requires approval. Re-invoke with approval_token to proceed.`,
+							// Same value under a neutral name: some hosts mask any field called "token".
+							approval_id: result.token,
+							prompt: `Tool "${def.name}" requires approval. Re-invoke with the same arguments and approval_token set to the approval_id value to proceed.`,
 							scope: def.scope,
 							risk: def.risk,
 						}),
