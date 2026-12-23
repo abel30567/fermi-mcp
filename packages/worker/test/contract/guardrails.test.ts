@@ -87,11 +87,12 @@ describe('MCP contract: defineTool guardrails', () => {
 		const client = await session()
 		const args = { name: 'contract_r1', sql: 'SELECT 1' }
 
-		const pending = resultJson<{ status: string; token: string }>(
+		const pending = resultJson<{ status: string; token: string; approval_id: string }>(
 			await client.callTool('retriever_set', args),
 		)
 		expect(pending.status).toBe('pending_approval')
 		expect(pending.token).toMatch(/^[0-9a-f-]{36}$/)
+		expect(pending.approval_id).toBe(pending.token)
 		expect(await env.FERMI_DB.prepare('SELECT * FROM retrievers').all()).toMatchObject({
 			results: [],
 		})

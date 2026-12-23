@@ -184,8 +184,8 @@ execute({ code: `
   const hits = await codemode.memory_recall({ query: "release", limit: 3 });
   return hits.length;
 ` })
-// → { status: "pending_approval", token: "..." }
-execute({ code: "...same code...", approval_token: "<token>" })
+// → { status: "pending_approval", token: "...", approval_id: "..." }   (same value twice)
+execute({ code: "...same code...", approval_token: "<approval_id>" })
 ```
 
 The sandbox has no raw `fetch`. To call an HTTP API, use the `fetch_url` capability,
