@@ -13,12 +13,14 @@ import {
 	listAgentArtifacts,
 	sha256Hex,
 } from '../src/channels/box-gateway.ts'
+import { handleFleetReaper } from '../src/cron/fleet-reaper.ts'
 import {
 	createCloudAgent,
 	getBox,
 	getCloudAgent,
 	registerBox,
 	updateBox,
+	updateCloudAgent,
 } from '../src/lib/fleet-store.ts'
 import { getSecret, putSecret } from '../src/lib/secrets-store.ts'
 import { enqueueTask, listTasks } from '../src/lib/task-store.ts'
@@ -45,7 +47,7 @@ function req(path: string, body: unknown = {}, token = `box-1.${SECRET}`): Reque
 	})
 }
 
-async function seedBoxAndAgent() {
+async function seedBoxAndAgent(extraPayload: Record<string, unknown> = {}) {
 	await registerBox(env.FERMI_DB, {
 		boxId: 'box-1',
 		provider: 'aws',
@@ -59,7 +61,7 @@ async function seedBoxAndAgent() {
 		channel: 'cloud',
 		sender: `cloud_agent:${AGENT_ID}`,
 		chatId: 'cloud',
-		payload: JSON.stringify({ prompt: 'do it', proof_contract: 'show it' }),
+		payload: JSON.stringify({ prompt: 'do it', proof_contract: 'show it', ...extraPayload }),
 		queue: QUEUE,
 	})
 	await createCloudAgent(env.FERMI_DB, {
@@ -717,5 +719,127 @@ describe('box inference-auth writeback', () => {
 			versions: { CPA_AUTH_CODEX: 1 },
 		})
 		expect(wrongBundle.status).toBe(403)
+	})
+})
+
+describe('old-runner guard for tasks with an effort (#104)', () => {
+	const REASON = 'runner_lacks_effort_support'
+	type Poll = { ok: boolean; task: { id: string } | null; resumed: boolean; control: unknown[] }
+	const poll = async (body: unknown = {}) =>
+		(await (await handleBoxPoll(req('/box/poll', body), env)).json()) as Poll
+	/** env whose FleetDO records the agents it is asked to release. */
+	const releases: string[] = []
+	const spyEnv = {
+		...env,
+		FLEET_DO: {
+			idFromName: () => 'global',
+			get: () => ({
+				fetch: async (url: string, init: { body: string }) => {
+					if (url.endsWith('/release')) releases.push(JSON.parse(init.body).agent_id)
+					return Response.json({ ok: true })
+				},
+			}),
+		},
+	} as unknown as Env
+
+	beforeAll(async () => {
+		await setupFleetSchema()
+		await setupTasksSchema()
+		await setupSecretsSchema()
+	})
+
+	beforeEach(async () => {
+		await clearFleet()
+		await clearTasks()
+		await clearSecrets()
+		releases.length = 0
+	})
+
+	async function expectFailedAndReleased(taskId: string) {
+		expect(await getCloudAgent(env.FERMI_DB, AGENT_ID)).toMatchObject({
+			status: 'failed',
+			exit_reason: REASON,
+			ended_at: expect.any(Number),
+		})
+		const [row] = await listTasks(env.FERMI_DB, { queue: QUEUE })
+		expect(row).toMatchObject({ id: taskId, status: 'failed', result: REASON })
+		expect((await getBox(env.FERMI_DB, 'box-1'))?.status).toBe('offline')
+	}
+
+	it('fails the task, agent and box, frees the slot, and still delivers control', async () => {
+		const task = await seedBoxAndAgent({ effort: 'high' })
+		await enqueueTask(env.FERMI_DB, {
+			channel: 'cloud',
+			sender: `stop:${AGENT_ID}`,
+			chatId: 'cloud',
+			payload: JSON.stringify({ type: 'stop' }),
+			queue: `${QUEUE}:ctl`,
+		})
+		const res = await handleBoxPoll(req('/box/poll', { lease_minutes: 60 }), spyEnv)
+		expect(await res.json()).toEqual({
+			ok: true,
+			task: null,
+			resumed: false,
+			control: [{ type: 'stop' }],
+		})
+		await expectFailedAndReleased(task.id)
+		expect(releases).toEqual([AGENT_ID])
+	})
+
+	it('only the exact declaration counts as support', async () => {
+		for (const supports of [undefined, null, [], ['other'], 'effort', { effort: true }]) {
+			await clearFleet()
+			await clearTasks()
+			const task = await seedBoxAndAgent({ effort: 'low' })
+			expect((await poll({ supports })).task, JSON.stringify(supports)).toBeNull()
+			await expectFailedAndReleased(task.id)
+		}
+	})
+
+	it('hands the task to a runner that declares support, first and resumed', async () => {
+		const task = await seedBoxAndAgent({ effort: 'high' })
+		const supports = ['effort']
+		expect(await poll({ supports })).toMatchObject({ task: { id: task.id }, resumed: false })
+		expect(await poll({ supports })).toMatchObject({ task: { id: task.id }, resumed: true })
+		expect((await getCloudAgent(env.FERMI_DB, AGENT_ID))?.status).toBe('running')
+	})
+
+	it('withholds a resumed task when the runner that comes back lacks support', async () => {
+		const task = await seedBoxAndAgent({ effort: 'high' })
+		await poll({ supports: ['effort'] })
+		expect(await poll()).toEqual({ ok: true, task: null, resumed: false, control: [] })
+		await expectFailedAndReleased(task.id)
+	})
+
+	it('a task without effort is handed out whatever the poll declares', async () => {
+		for (const body of [{}, { supports: ['effort'] }]) {
+			await clearFleet()
+			await clearTasks()
+			const task = await seedBoxAndAgent()
+			expect((await poll(body)).task?.id).toBe(task.id)
+			expect((await getCloudAgent(env.FERMI_DB, AGENT_ID))?.status).toBe('running')
+		}
+	})
+
+	it('the old runner is not left looping: later calls change nothing and the reaper revokes the box', async () => {
+		const task = await seedBoxAndAgent({ effort: 'high' })
+		await updateCloudAgent(env.FERMI_DB, AGENT_ID, { boxId: 'box-1' })
+		await poll()
+		// What today's runner does next: announce itself, heartbeat (box shows online again), re-poll.
+		await handleBoxReport(req('/box/report', { note: 'runner up, route=claude' }), env)
+		expect((await handleBoxHeartbeat(req('/box/heartbeat'), env)).status).toBe(200)
+		expect(await poll()).toEqual({ ok: true, task: null, resumed: false, control: [] })
+		expect(await getCloudAgent(env.FERMI_DB, AGENT_ID)).toMatchObject({
+			status: 'failed',
+			exit_reason: REASON,
+			restart_count: 0,
+		})
+		const [row] = await listTasks(env.FERMI_DB, { queue: QUEUE })
+		expect(row).toMatchObject({ id: task.id, status: 'failed' })
+
+		await handleFleetReaper(env)
+		expect((await getBox(env.FERMI_DB, 'box-1'))?.status).toBe('destroyed')
+		// 401 is what makes the runner power off.
+		expect((await handleBoxPoll(req('/box/poll'), env)).status).toBe(401)
 	})
 })

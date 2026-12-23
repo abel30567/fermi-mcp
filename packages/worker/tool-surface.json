@@ -1200,6 +1200,15 @@
 					"type": "string",
 					"description": "Override the route model id (e.g. gpt-6-astra)"
 				},
+				"effort": {
+					"type": "string",
+					"enum": [
+						"low",
+						"medium",
+						"high"
+					],
+					"description": "Reasoning effort for the harness; omit for the model's default. Routes claude and antigravity only. On claude the model (this launch's, else the fleet default) must support it: Fable, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+."
+				},
 				"account": {
 					"type": "string",
 					"pattern": "^[a-z][a-z0-9_]{0,31}$",

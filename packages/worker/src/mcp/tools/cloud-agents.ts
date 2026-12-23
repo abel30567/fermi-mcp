@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { listAgentArtifacts } from '../../channels/box-gateway.ts'
 import { fleetRelease } from '../../do/fleet-do.ts'
 import { getFleetConfig } from '../../lib/fleet-config.ts'
-import { launchCloudAgent } from '../../lib/fleet-launch.ts'
+import { EFFORT_LEVELS, launchCloudAgent } from '../../lib/fleet-launch.ts'
 import {
 	CLAUDE_ACCOUNT_RE,
 	type CloudAgentView,
@@ -61,6 +61,12 @@ export const cloudAgentLaunchSchema = {
 		.default('claude')
 		.describe('Inference route for the agent harness'),
 	model: z.string().optional().describe('Override the route model id (e.g. gpt-6-astra)'),
+	effort: z
+		.enum(EFFORT_LEVELS)
+		.optional()
+		.describe(
+			"Reasoning effort for the harness; omit for the model's default. Routes claude and antigravity only. On claude the model (this launch's, else the fleet default) must support it: Fable, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+.",
+		),
 	account: z
 		.string()
 		.regex(CLAUDE_ACCOUNT_RE)

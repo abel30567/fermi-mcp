@@ -7,7 +7,11 @@ import {
 	updateFleetConfig,
 	validateFleetConfigPatch,
 } from '../src/lib/fleet-config.ts'
-import { launchCloudAgent } from '../src/lib/fleet-launch.ts'
+import {
+	type LaunchInput,
+	claudeModelSupportsEffort,
+	launchCloudAgent,
+} from '../src/lib/fleet-launch.ts'
 import {
 	createCloudAgent,
 	getBox,
@@ -533,5 +537,140 @@ describe('antigravity route support', () => {
 			unavailable: false,
 			consecutive_api_errors: 0,
 		})
+	})
+})
+
+describe('launch effort (#104)', () => {
+	const base = {
+		prompt: 'build feature X end to end',
+		proof_contract: '{"kind":"artifact","name":"out.txt","min_bytes":1}',
+	}
+	/** The admin endpoint hands launchCloudAgent raw JSON, so tests bypass the input type. */
+	const launch = (input: Record<string, unknown>) =>
+		launchCloudAgent(env, { ...base, ...input } as unknown as LaunchInput)
+	const taskPayloads = async () =>
+		(
+			await env.FERMI_DB.prepare('SELECT payload FROM tasks').all<{ payload: string }>()
+		).results.map((r) => r.payload)
+
+	beforeAll(async () => {
+		await setupFleetSchema()
+		await setupTasksSchema()
+		await setupSecretsSchema()
+	})
+	beforeEach(async () => {
+		await clearFleet()
+		await clearTasks()
+		await clearSecrets()
+		await env.FERMI_KV.delete('fleet:config')
+	})
+
+	it('without effort, the payload string and the launch result are exactly as before', async () => {
+		const res = await launch({ model: 'claude-haiku-4-5', repo: 'o/r' })
+		expect(await taskPayloads()).toEqual([
+			'{"prompt":"build feature X end to end","proof_contract":"{\\"kind\\":\\"artifact\\",\\"name\\":\\"out.txt\\",\\"min_bytes\\":1}","route":"claude","model":"claude-haiku-4-5","skills":[],"sessions":[],"repo":"o/r","branch":null}',
+		])
+		expect(Object.keys(res)).toEqual(['ok', 'agent_id', 'queue', 'task_id', 'status', 'provision'])
+	})
+
+	it('puts a valid effort in the payload and the result, changing nothing else', async () => {
+		for (const [route, effort] of [
+			['claude', 'low'],
+			['claude', 'medium'],
+			['antigravity', 'high'],
+		]) {
+			await clearTasks()
+			const plain = await launch({ route })
+			const res = await launch({ route, effort })
+			expect(res).toMatchObject({ ok: true, effort })
+			const [before, after] = (await taskPayloads()).map((p) => JSON.parse(p))
+			expect([before, after].filter((p) => 'effort' in p)).toHaveLength(1)
+			const withEffort = 'effort' in before ? before : after
+			const without = 'effort' in before ? after : before
+			expect(withEffort).toEqual({ ...without, effort })
+			if (!plain.ok || !res.ok) throw new Error('launch refused')
+			const a = await getCloudAgent(env.FERMI_DB, plain.agent_id)
+			const b = await getCloudAgent(env.FERMI_DB, res.agent_id)
+			expect([b?.route, b?.account]).toEqual([a?.route, a?.account])
+		}
+	})
+
+	it('refuses bad levels, routes and models before creating anything', async () => {
+		const levels = { ok: false, error: 'invalid_effort', allowed: ['low', 'medium', 'high'] }
+		for (const effort of ['max', 'xhigh', 'HIGH', '', null, 2, true, ['high'], { level: 'high' }]) {
+			expect(await launch({ effort }), JSON.stringify(effort)).toEqual(levels)
+		}
+		for (const route of ['codex', 'grok']) {
+			expect(await launch({ route, effort: 'high' })).toEqual({
+				ok: false,
+				error: 'effort_route_unsupported',
+				route,
+				supported: ['claude', 'antigravity'],
+			})
+		}
+		expect(await launch({ model: 'claude-haiku-4-5', effort: 'high' })).toEqual({
+			ok: false,
+			error: 'effort_model_unsupported',
+			model: 'claude-haiku-4-5',
+			supported: ['Fable', 'Opus 4.6+', 'Sonnet 4.6+', 'Haiku 5.5+'],
+		})
+		expect(await taskPayloads()).toEqual([])
+		expect(await listCloudAgents(env.FERMI_DB)).toEqual([])
+	})
+
+	it('judges the fleet default model when the launch names none', async () => {
+		await env.FERMI_KV.put('fleet:config', JSON.stringify({ claude_model: 'claude-opus-4-5' }))
+		for (const model of [undefined, '']) {
+			expect(await launch({ model, effort: 'low' })).toMatchObject({
+				ok: false,
+				error: 'effort_model_unsupported',
+				model: 'claude-opus-4-5',
+			})
+		}
+		// The launch model wins over the default, and antigravity ignores the claude default.
+		expect(await launch({ model: 'claude-opus-5-6', effort: 'low' })).toMatchObject({ ok: true })
+		expect(await launch({ route: 'antigravity', effort: 'low' })).toMatchObject({ ok: true })
+	})
+
+	it('knows which Claude models support effort', async () => {
+		const table: [string, boolean][] = [
+			[(await getFleetConfig(env)).claude_model, true],
+			['claude-fable-5', true],
+			['claude-fable-5-1', true],
+			['claude-opus-5-6', true],
+			['claude-opus-5-6[1m]', true],
+			['claude-opus-5', true],
+			['claude-opus-4-6', true],
+			['claude-opus-4-6-20260205', true],
+			['claude-opus-4-5', false],
+			['claude-opus-4-5-20251101', false],
+			['claude-opus-4-20250514', false],
+			['claude-sonnet-5-6', true],
+			['claude-sonnet-4-6[1m]', true],
+			['claude-sonnet-4-5', false],
+			['claude-sonnet-4-20250514', false],
+			['claude-haiku-5-5', true],
+			['claude-haiku-6', true],
+			['claude-haiku-5', false],
+			['claude-haiku-4-5', false],
+			['claude-haiku-4-5-20251001', false],
+			['claude-3-7-sonnet-20250219', false],
+			['claude-opus-4-6[2m]', false],
+			['opus', false],
+			['gpt-6-astra', false],
+			['', false],
+		]
+		for (const [model, supported] of table) {
+			expect(claudeModelSupportsEffort(model), model).toBe(supported)
+		}
+	})
+
+	it('the MCP schema takes the three levels and leaves an absent effort absent', () => {
+		const schema = z.object(cloudAgentLaunchSchema)
+		expect(schema.parse({ ...base, effort: 'medium' }).effort).toBe('medium')
+		expect(schema.parse(base)).not.toHaveProperty('effort')
+		for (const effort of ['max', null, 1]) {
+			expect(schema.safeParse({ ...base, effort }).success).toBe(false)
+		}
 	})
 })

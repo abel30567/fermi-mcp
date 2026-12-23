@@ -100,18 +100,32 @@ export async function handleBoxHeartbeat(request: Request, env: Env): Promise<Re
 	})
 }
 
+/** Whether a work task's payload asks for an effort level (#104). */
+function taskHasEffort(payload: string): boolean {
+	try {
+		return JSON.parse(payload)?.effort !== undefined
+	} catch {
+		return false
+	}
+}
+
 /**
  * One poll returns at most one work task (leased to this box) plus every
  * pending control message (delivered exactly once — claimed and completed in
  * the same request). A task this box already holds (runner restarted mid-run,
  * #42/#7) is handed back first with `resumed: true` and a renewed lease.
+ * A runner that does not declare `supports: ["effort"]` would ignore the level
+ * silently, so a task carrying one is failed instead of handed out (#104).
  */
 export async function handleBoxPoll(request: Request, env: Env): Promise<Response> {
 	const box = await authBox(request, env)
 	if (!box) return new Response('Unauthorized', { status: 401 })
 	const agentId = boxMeta(box).agent_id
 	if (!agentId) return Response.json({ ok: false, error: 'box_has_no_agent' }, { status: 400 })
-	const body = (await request.json().catch(() => ({}))) as { lease_minutes?: number }
+	const body = (await request.json().catch(() => ({}))) as {
+		lease_minutes?: number
+		supports?: unknown
+	}
 	const queue = `agent:${agentId}`
 
 	const control = await claimTasks(env.FERMI_DB, {
@@ -131,7 +145,20 @@ export async function handleBoxPoll(request: Request, env: Env): Promise<Respons
 	const task =
 		resumed ??
 		(await claimTasks(env.FERMI_DB, { queue, limit: 1, claimedBy: box.box_id, leaseMs }))[0]
-	if (task) {
+	const supportsEffort = Array.isArray(body.supports) && body.supports.includes('effort')
+	const withheld = task != null && !supportsEffort && taskHasEffort(task.payload)
+	if (withheld) {
+		await failOpenTask(env.FERMI_DB, task.id, 'runner_lacks_effort_support')
+		await updateCloudAgent(env.FERMI_DB, agentId, {
+			status: 'failed',
+			endedAt: Date.now(),
+			exitReason: 'runner_lacks_effort_support',
+		})
+		const { fleetRelease } = await import('../do/fleet-do.ts')
+		await fleetRelease(env, agentId)
+		// Reaper terminates the box next tick (agent no longer live).
+		await updateBox(env.FERMI_DB, box.box_id, { status: 'offline' })
+	} else if (task) {
 		const agent = await getCloudAgent(env.FERMI_DB, agentId)
 		if (agent && agent.status === 'launching') {
 			await updateCloudAgent(env.FERMI_DB, agentId, { status: 'running' })
@@ -139,8 +166,8 @@ export async function handleBoxPoll(request: Request, env: Env): Promise<Respons
 	}
 	return Response.json({
 		ok: true,
-		task: task ?? null,
-		resumed: resumed != null,
+		task: withheld ? null : (task ?? null),
+		resumed: resumed != null && !withheld,
 		control: control.map((c) => JSON.parse(c.payload)),
 	})
 }

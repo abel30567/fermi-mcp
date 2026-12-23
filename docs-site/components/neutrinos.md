@@ -16,7 +16,8 @@ A **neutrino** is a disposable EC2 box born for one task: it boots, claims its t
 {
   "prompt": "Add a gradient() function to testbed with tests",
   "proof_contract": "{\"kind\":\"artifact\",\"name\":\"out.diff\",\"min_bytes\":1}",
-  "route": "claude",          // or "codex" | "grok"
+  "route": "claude",          // or "codex" | "grok" | "antigravity"
+  "effort": "medium",          // optional: "low" | "medium" | "high"; omit for the model's default
   "budget_usd": 0.25,          // soft cap, EC2 wall-clock only
   "ttl_seconds": 3600,
   "skills": ["github-api"],    // Fermi skills preloaded into the box context
@@ -56,6 +57,8 @@ Legacy free-text contracts are grandfathered; new launches should always pass st
 Cost intuition: a `t3.small` is $0.0208/hr. The 100-agent run (~6 minutes median per box) cost about **$1.60 of EC2** and zero marginal inference.
 
 Sizing: `t3.small` (2 GiB) is fine for Python-only verifiers and small fixes. Node/TypeScript builders — `tsc` on large repos, type-aware ESLint, jest/vitest, `cdk synth` — OOM-kill the harness there; launch those with `instance_type: "t3.medium"` (4 GiB). The type must be in `allowed_instance_types`, is stored on the agent, and prices its accrual.
+
+Effort: `effort` sets how hard the model reasons, on routes `claude` and `antigravity` only. On `claude` the model that will run (the launch `model`, else the fleet's `claude_model`) must be a Fable model, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+, because Claude Code ignores the level on older ones. Anything else is refused before an agent, task or reservation exists: `invalid_effort`, `effort_route_unsupported` or `effort_model_unsupported`, each with the accepted values. `effort` never changes the route, model or account, and is echoed in the launch result. `POST /admin/fleet/launch` takes the same field and applies the same checks.
 
 ## Operating it
 
@@ -115,3 +118,4 @@ Liveness is on the agent record, not in the event log: `last_heartbeat_at` (runn
 | Cost above budget | soft cap raced between polls | budgets bound *expected* spend; TTL bounds worst case |
 | `working: turns=N` then `runner up`, then silence | runner OOM-killed mid-task and restarted (2 GiB box, Node tooling) | runner ≥ f9befad resumes the held task; worker fails older runners as `runner_restarted`; relaunch on `t3.medium` |
 | Agent `running`, box heartbeat stale | runner process died for good | reaper fails it `runner_stalled` within `heartbeat_stale_ms` (10 min) and tears the box down |
+| Agent `failed`, `runner_lacks_effort_support` | launch had an `effort`, but the box's runner did not declare `supports: ["effort"]` when it polled (older pin, or a box prepared before the pin moved) | pin a runner that supports effort and relaunch, or launch without `effort` |
