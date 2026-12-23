@@ -1,5 +1,6 @@
 import { fleetRelease, fleetReserve } from '../do/fleet-do.ts'
 import {
+	type FleetConfig,
 	accruedCostUsd,
 	getFleetConfig,
 	monthSpendUsd,
@@ -16,6 +17,30 @@ import { parseProofContract } from './proof-contract.ts'
 import { COLAB_ROUTES, type ProvisionOutcome, dispatchProvision } from './provisioner.ts'
 import { getSecret } from './secrets-store.ts'
 import { enqueueTask } from './task-store.ts'
+
+export const EFFORT_LEVELS = ['low', 'medium', 'high'] as const
+export type EffortLevel = (typeof EFFORT_LEVELS)[number]
+
+/** Routes whose harness takes an effort level (#104). */
+const EFFORT_ROUTES = ['claude', 'antigravity']
+
+/** First [major, minor] of each Claude family that supports effort; older models ignore the level. */
+const EFFORT_CLAUDE_MIN: Record<string, [number, number]> = {
+	fable: [0, 0],
+	opus: [4, 6],
+	sonnet: [4, 6],
+	haiku: [5, 5],
+}
+const EFFORT_CLAUDE_MODELS = ['Fable', 'Opus 4.6+', 'Sonnet 4.6+', 'Haiku 5.5+']
+// claude-<family>-<major>[-<minor>][-<yyyymmdd>][[1m]]
+const CLAUDE_MODEL_RE = /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?(?:\[1m\])?$/
+
+export function claudeModelSupportsEffort(model: string): boolean {
+	const [, family, major, minor = '0'] = CLAUDE_MODEL_RE.exec(model) ?? []
+	const min = EFFORT_CLAUDE_MIN[family]
+	if (!min) return false
+	return Number(major) > min[0] || (Number(major) === min[0] && Number(minor) >= min[1])
+}
 
 export interface LaunchInput {
 	prompt: string
@@ -34,6 +59,8 @@ export interface LaunchInput {
 	parent_task_id?: string
 	/** EC2 size for this launch; must be in fleet:config.allowed_instance_types (#43). */
 	instance_type?: string
+	/** Reasoning effort for the harness (#104); absent = the model's default. */
+	effort?: EffortLevel
 }
 
 export type LaunchResult =
@@ -45,7 +72,38 @@ export type LaunchResult =
 			task_id: string
 			status: string
 			provision: ProvisionOutcome
+			effort?: EffortLevel
 	  }
+
+/**
+ * Refuse an effort the harness would reject or silently ignore (#104). Checks
+ * the raw value: the admin endpoint passes unvalidated JSON, so null and
+ * non-strings land here too.
+ */
+function effortError(
+	input: LaunchInput,
+	config: FleetConfig,
+): Extract<LaunchResult, { ok: false }> | null {
+	if (input.effort === undefined) return null
+	if (!EFFORT_LEVELS.includes(input.effort)) {
+		return { ok: false, error: 'invalid_effort', allowed: [...EFFORT_LEVELS] }
+	}
+	const route = input.route ?? 'claude'
+	if (!EFFORT_ROUTES.includes(route)) {
+		return { ok: false, error: 'effort_route_unsupported', route, supported: [...EFFORT_ROUTES] }
+	}
+	// The runner treats an empty model as unset, so it falls back here as well.
+	const model = input.model || config.claude_model
+	if (route === 'claude' && !claudeModelSupportsEffort(model)) {
+		return {
+			ok: false,
+			error: 'effort_model_unsupported',
+			model,
+			supported: [...EFFORT_CLAUDE_MODELS],
+		}
+	}
+	return null
+}
 
 /** Single launch path shared by the MCP tool and the admin endpoint. */
 export async function launchCloudAgent(env: Env, input: LaunchInput): Promise<LaunchResult> {
@@ -81,6 +139,8 @@ export async function launchCloudAgent(env: Env, input: LaunchInput): Promise<La
 	if (config.provider === 'colab' && !input.box_id && !COLAB_ROUTES.has(route)) {
 		return { ok: false, error: 'colab_route_unsupported', route, supported: [...COLAB_ROUTES] }
 	}
+	const badEffort = effortError(input, config)
+	if (badEffort) return badEffort
 	const sizing = resolveInstanceType(config, input.instance_type)
 	if (!sizing.ok) return { ok: false, error: sizing.error, allowed: sizing.allowed }
 	if (input.box_id) {
@@ -126,6 +186,8 @@ export async function launchCloudAgent(env: Env, input: LaunchInput): Promise<La
 			sessions: input.sessions ?? [],
 			repo: input.repo ?? null,
 			branch: input.branch ?? null,
+			// Only when set: a launch without effort keeps today's exact payload.
+			...(input.effort ? { effort: input.effort } : {}),
 		}),
 		queue,
 		parentTaskId: input.parent_task_id,
@@ -156,5 +218,6 @@ export async function launchCloudAgent(env: Env, input: LaunchInput): Promise<La
 		task_id: task.id,
 		status: created.status,
 		provision,
+		...(input.effort ? { effort: input.effort } : {}),
 	}
 }
