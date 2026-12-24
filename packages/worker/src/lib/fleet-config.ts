@@ -68,6 +68,11 @@ export const HOURLY_RATES: Record<string, number> = {
 	't3.small': 0.0208,
 	't3.medium': 0.0416,
 	't3.large': 0.0832,
+	't3.xlarge': 0.1664,
+}
+
+function hasHourlyRate(instanceType: string): boolean {
+	return Object.hasOwn(HOURLY_RATES, instanceType)
 }
 
 export async function getFleetConfig(env: Env): Promise<FleetConfig> {
@@ -80,16 +85,30 @@ export async function getFleetConfig(env: Env): Promise<FleetConfig> {
 	}
 }
 
-/** Resolve a launch's instance type: explicit must be allowlisted, else the fleet default. */
+/**
+ * Resolve a launch's instance type: explicit must be allowlisted, else the fleet
+ * default. Either way it needs a price, or budgets cannot count it (#107).
+ */
 export function resolveInstanceType(
 	config: FleetConfig,
 	requested: string | undefined,
-): { ok: true; instance_type: string } | { ok: false; error: string; allowed: string[] } {
-	if (requested === undefined) return { ok: true, instance_type: config.instance_type }
-	if (!config.allowed_instance_types.includes(requested)) {
+):
+	| { ok: true; instance_type: string }
+	| { ok: false; error: 'instance_type_not_allowed'; allowed: string[] }
+	| { ok: false; error: 'instance_type_not_priced'; instance_type: string; priced: string[] } {
+	if (requested !== undefined && !config.allowed_instance_types.includes(requested)) {
 		return { ok: false, error: 'instance_type_not_allowed', allowed: config.allowed_instance_types }
 	}
-	return { ok: true, instance_type: requested }
+	const instanceType = requested ?? config.instance_type
+	if (!hasHourlyRate(instanceType)) {
+		return {
+			ok: false,
+			error: 'instance_type_not_priced',
+			instance_type: instanceType,
+			priced: Object.keys(HOURLY_RATES),
+		}
+	}
+	return { ok: true, instance_type: instanceType }
 }
 
 /**
@@ -157,6 +176,13 @@ export function validateFleetConfigPatch(
 		}
 	}
 	if (Object.keys(patch).length === 0) return { ok: false, error: 'no editable fields supplied' }
+	// Only the supplied values: a stored unpriced type must not block other edits (#107).
+	const unpriced = [patch.instance_type ?? [], patch.allowed_instance_types ?? []]
+		.flat()
+		.find((t) => !hasHourlyRate(t))
+	if (unpriced !== undefined) {
+		return { ok: false, error: `instance_type_not_priced: ${unpriced}` }
+	}
 	const config: FleetConfig = { ...current, ...patch }
 	if (!config.allowed_instance_types.includes(config.instance_type)) {
 		return { ok: false, error: 'instance_type must be one of allowed_instance_types' }
@@ -309,8 +335,11 @@ export async function updateFleetConfig(
 	return { ok: true, config: verdict.config }
 }
 
+/** An unknown type counts at the highest known price, so budgets never undercount it (#107). */
 export function hourlyRate(instanceType: string): number {
-	return HOURLY_RATES[instanceType] ?? HOURLY_RATES['t3.small']
+	return hasHourlyRate(instanceType)
+		? HOURLY_RATES[instanceType]
+		: Math.max(...Object.values(HOURLY_RATES))
 }
 
 /** Estimated cost of a run: wall-clock hours x instance rate. */
