@@ -19,6 +19,10 @@ import { failOpenTask } from '../lib/task-store.ts'
 
 const LIVE_AGENT = new Set(['launching', 'running', 'waiting_human'])
 
+/** The orphan sweep spares instances younger than this: a box launched during
+ * the tick is in the EC2 list but not in the rows read before it (#106). */
+const ORPHAN_GRACE_MS = 5 * 60_000
+
 export interface ReapPlan {
 	expire_agents: { id: string; reason: string }[]
 	terminate_boxes: string[]
@@ -143,8 +147,8 @@ export async function handleFleetReaper(env: Env): Promise<void> {
 			await terminateInstances(creds, config.region, instanceRefs)
 		}
 		// Orphan sweep: any fleet-tagged instance AWS knows about that no live
-		// box row claims gets terminated. Nothing tagged fermi-fleet may outlive
-		// its registry row.
+		// box row claims gets terminated once it is past the launch grace. Nothing
+		// tagged fermi-fleet may outlive its registry row.
 		const live = await listFleetInstances(creds, config.region)
 		if (live.ok) {
 			const knownRefs = new Set(
@@ -153,7 +157,15 @@ export async function handleFleetReaper(env: Env): Promise<void> {
 					.map((b) => b.instance_ref)
 					.filter(Boolean),
 			)
-			const orphans = live.instanceIds.filter((id) => !knownRefs.has(id))
+			const orphans: string[] = []
+			for (const { id, launchedAt } of live.instances) {
+				if (knownRefs.has(id)) continue
+				if (launchedAt === null) {
+					console.warn(`fleet reaper: instance ${id} has no readable launch time, not swept`)
+				} else if (now - launchedAt >= ORPHAN_GRACE_MS) {
+					orphans.push(id)
+				}
+			}
 			if (orphans.length > 0) await terminateInstances(creds, config.region, orphans)
 		}
 	}
