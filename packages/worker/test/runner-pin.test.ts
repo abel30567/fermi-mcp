@@ -2,7 +2,7 @@ import { env, fetchMock } from 'cloudflare:test'
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { pinRunner } from '../src/lib/fleet-config.ts'
 import type { CloudAgentRow } from '../src/lib/fleet-store.ts'
-import { bootstrapUserData, dispatchProvision } from '../src/lib/provisioner.ts'
+import { bootstrapUserData, colabBootScript, dispatchProvision } from '../src/lib/provisioner.ts'
 import { runnerFetchScript, runnerPinFromConfig, runnerUrl } from '../src/lib/runner-pin.ts'
 import { setupFleetSchema } from './setup-d1.ts'
 
@@ -60,6 +60,45 @@ describe('runner boot pin (#34)', () => {
 		expect(script).toContain('sha512sum -c -')
 		expect(script).not.toContain('CLAUDE_MODEL=')
 		expect(userData()).not.toContain('/opt/fermi/antigravity/antigravity')
+	})
+
+	it('user-data stops and masks automatic updates before the runner fetch and start, under 16 KiB', () => {
+		const units =
+			'apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service'
+		const harness = { name: 'hbar-linux-x64.tar.gz', sha256: 'e'.repeat(64), version: '2.1.0' }
+		for (const route of ['claude', 'codex', 'grok', 'antigravity']) {
+			const script = userData({
+				route,
+				harness,
+				claudeModel: 'claude-opus-4-6[1m]',
+				antigravityModel: 'gemini-4-neon',
+			})
+			const lines = script.split('\n')
+			const stop = lines.indexOf(`timeout 60 systemctl stop ${units} || true`)
+			const mask = lines.indexOf(`systemctl mask ${units} || true`)
+			expect(stop).toBeGreaterThan(-1)
+			expect(mask).toBe(stop + 1)
+			expect(mask).toBeLessThan(lines.findIndex((l) => l.startsWith('curl ')))
+			expect(mask).toBeLessThan(
+				lines.findIndex((l) => l.startsWith('systemctl start fermi-runner')),
+			)
+			expect(new TextEncoder().encode(script).byteLength).toBeLessThan(16_384)
+		}
+	})
+
+	it('the Colab boot has no systemctl call', () => {
+		const script = colabBootScript({
+			boxId: 'box-test',
+			agentId: 'ca_test',
+			queue: 'default',
+			route: 'claude',
+			ttlSeconds: 3600,
+			mcpBaseUrl: 'https://fermi.example.com',
+			boxToken: 'box-test.supersecret',
+			claudeModel: null,
+			runnerPin: PIN,
+		})
+		expect(script).not.toContain('systemctl')
 	})
 
 	it('dispatchProvision refuses launch when the runner pin is unset', async () => {

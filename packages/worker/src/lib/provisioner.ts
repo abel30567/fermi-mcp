@@ -89,6 +89,19 @@ export function antigravityInstallLines(): string[] {
 	]
 }
 
+const AUTO_UPDATE_UNITS =
+	'apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service'
+
+/**
+ * Ubuntu's automatic updates restart services, the runner included, mid-task (ISSUE-111).
+ * Updates belong in the image. Best effort: a missing unit never stops the boot, and
+ * the stop is bounded because unattended-upgrades may take up to 30 min to stop.
+ */
+const STOP_AUTO_UPDATES = [
+	`timeout 60 systemctl stop ${AUTO_UPDATE_UNITS} || true`,
+	`systemctl mask ${AUTO_UPDATE_UNITS} || true`,
+]
+
 export function bootstrapUserData(opts: BootOpts): string {
 	// Belt-and-braces shutdown: the instance halts itself even if the reaper
 	// and the runner both die (InstanceInitiatedShutdownBehavior=terminate).
@@ -97,6 +110,7 @@ export function bootstrapUserData(opts: BootOpts): string {
 		'#!/bin/bash',
 		'set -euo pipefail',
 		`shutdown -h +${shutdownMinutes}`,
+		...STOP_AUTO_UPDATES,
 		'mkdir -p /etc/fermi /opt/fermi',
 		// Fetch+verify the pinned runner BEFORE the box token exists on disk:
 		// a tampered download aborts here (set -e), credentials never land, the
