@@ -6,7 +6,7 @@
 set -u
 cd "$(dirname "$0")/../.."
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 1
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/root/etc"
 fail=0
@@ -29,12 +29,12 @@ import('./src/lib/provisioner.ts').then(m => console.log(m.bootstrapUserData({
   boxId: 'box-test', agentId: 'ca_test', queue: 'default', route: 'codex', ttlSeconds: 3600,
   mcpBaseUrl: null, boxToken: 'box-test.supersecret', claudeModel: null,
   runnerPin: { ref: 'a'.repeat(40), files: { 'box-runner.mjs': '$SHA' } },
-})))" | sed "s#/etc/fermi#$WORK/root/etc/fermi#g; s#/opt/fermi#$WORK/root/opt/fermi#g" > "$WORK/userdata.sh"
+})))" | sed "s#/etc/fermi#$WORK/root/etc/fermi#g; s#/opt/fermi#$WORK/root/opt/fermi#g; s#/etc/systemd#$WORK/root/etc/systemd#g" > "$WORK/userdata.sh"
 grep -q '^set -euo pipefail$' "$WORK/userdata.sh" || bad 'user-data generation failed'
 
 bash "$WORK/userdata.sh" 2>/dev/null || bad 'the boot script exited non-zero'
 UNITS='apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service'
-printf 'stop %s\nmask %s\nstart fermi-runner\n' "$UNITS" "$UNITS" > "$WORK/want"
+printf 'stop %s\nmask %s\ndaemon-reload\nstart fermi-runner\n' "$UNITS" "$UNITS" > "$WORK/want"
 diff "$WORK/want" "$WORK/calls" || bad 'systemctl calls differ (want <, got >)'
 grep -q '^BOX_ID=box-test$' "$WORK/root/etc/fermi/box.env" || bad 'box.env not written'
 

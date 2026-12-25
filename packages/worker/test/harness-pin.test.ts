@@ -37,6 +37,8 @@ function masterUserData(o: Opts): string {
 		`shutdown -h +${Math.ceil(o.ttlSeconds / 60) + 5}`,
 		`timeout 60 systemctl stop ${UNITS} || true`,
 		`systemctl mask ${UNITS} || true`,
+		"mkdir -p /etc/systemd/system/fermi-runner.service.d && printf '[Service]\\nOOMPolicy=continue\\n' > /etc/systemd/system/fermi-runner.service.d/oom-policy.conf || true",
+		'systemctl daemon-reload || true',
 		'mkdir -p /etc/fermi /opt/fermi',
 		runnerFetchScript(o.runnerPin),
 		'cat > /etc/fermi/box.env <<EOF',
