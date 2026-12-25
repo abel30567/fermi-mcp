@@ -56,7 +56,7 @@ Legacy free-text contracts are grandfathered; new launches should always pass st
 
 Cost intuition: a `t3.small` is $0.0208/hr. The 100-agent run (~6 minutes median per box) cost about **$1.60 of EC2** and zero marginal inference.
 
-Sizing: `t3.small` (2 GiB) is fine for Python-only verifiers and small fixes. Node/TypeScript builders — `tsc` on large repos, type-aware ESLint, jest/vitest, `cdk synth` — OOM-kill the harness there; launch those with `instance_type: "t3.medium"` (4 GiB). The type must be in `allowed_instance_types`, is stored on the agent, and prices its accrual.
+Sizing: `t3.small` (2 GiB) is fine for Python-only verifiers and small fixes. Node/TypeScript builders — `tsc` on large repos, type-aware ESLint, jest/vitest, `cdk synth` — OOM-kill the harness there; launch those with `instance_type: "t3.medium"` (4 GiB). The type must be in `allowed_instance_types`, is stored on the agent, and prices its accrual. It also needs a price in `HOURLY_RATES` (`packages/worker/src/lib/fleet-config.ts`): launches and config edits that name a type without one are refused with `instance_type_not_priced`.
 
 Effort: `effort` sets how hard the model reasons, on routes `claude` and `antigravity` only. On `claude` the model that will run (the launch `model`, else the fleet's `claude_model`) must be a Fable model, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+, because Claude Code ignores the level on older ones. Anything else is refused before an agent, task or reservation exists: `invalid_effort`, `effort_route_unsupported` or `effort_model_unsupported`, each with the accepted values. `effort` never changes the route, model or account, and is echoed in the launch result. `POST /admin/fleet/launch` takes the same field and applies the same checks.
 

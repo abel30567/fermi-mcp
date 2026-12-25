@@ -142,7 +142,7 @@ export async function launchCloudAgent(env: Env, input: LaunchInput): Promise<La
 	const badEffort = effortError(input, config)
 	if (badEffort) return badEffort
 	const sizing = resolveInstanceType(config, input.instance_type)
-	if (!sizing.ok) return { ok: false, error: sizing.error, allowed: sizing.allowed }
+	if (!sizing.ok) return sizing
 	if (input.box_id) {
 		const box = await getBox(env.FERMI_DB, input.box_id)
 		if (!box || box.status === 'destroyed') {
