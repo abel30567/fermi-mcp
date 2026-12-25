@@ -26,12 +26,17 @@ const base: Opts = {
 	runnerPin: RUNNER,
 }
 
+const UNITS =
+	'apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service'
+
 // bootstrapUserData as it is on master, for the same input.
 function masterUserData(o: Opts): string {
 	return [
 		'#!/bin/bash',
 		'set -euo pipefail',
 		`shutdown -h +${Math.ceil(o.ttlSeconds / 60) + 5}`,
+		`timeout 60 systemctl stop ${UNITS} || true`,
+		`systemctl mask ${UNITS} || true`,
 		'mkdir -p /etc/fermi /opt/fermi',
 		runnerFetchScript(o.runnerPin),
 		'cat > /etc/fermi/box.env <<EOF',
