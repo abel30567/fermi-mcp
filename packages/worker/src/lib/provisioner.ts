@@ -102,6 +102,17 @@ const STOP_AUTO_UPDATES = [
 	`systemctl mask ${AUTO_UPDATE_UNITS} || true`,
 ]
 
+const RUNNER_DROP_IN = '/etc/systemd/system/fermi-runner.service.d'
+
+/**
+ * By default systemd stops the whole runner when the kernel kills one of its children
+ * for memory, e.g. a browser tab (ISSUE-114). Best effort: a failure never stops the boot.
+ */
+const CONTINUE_ON_CHILD_OOM = [
+	`mkdir -p ${RUNNER_DROP_IN} && printf '[Service]\\nOOMPolicy=continue\\n' > ${RUNNER_DROP_IN}/oom-policy.conf || true`,
+	'systemctl daemon-reload || true',
+]
+
 export function bootstrapUserData(opts: BootOpts): string {
 	// Belt-and-braces shutdown: the instance halts itself even if the reaper
 	// and the runner both die (InstanceInitiatedShutdownBehavior=terminate).
@@ -111,6 +122,7 @@ export function bootstrapUserData(opts: BootOpts): string {
 		'set -euo pipefail',
 		`shutdown -h +${shutdownMinutes}`,
 		...STOP_AUTO_UPDATES,
+		...CONTINUE_ON_CHILD_OOM,
 		'mkdir -p /etc/fermi /opt/fermi',
 		// Fetch+verify the pinned runner BEFORE the box token exists on disk:
 		// a tampered download aborts here (set -e), credentials never land, the

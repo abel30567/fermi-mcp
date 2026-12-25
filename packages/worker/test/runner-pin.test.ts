@@ -86,6 +86,32 @@ describe('runner boot pin (#34)', () => {
 		}
 	})
 
+	it('user-data loads the OOMPolicy=continue drop-in before the runner start on every route, under 16 KiB', () => {
+		const dir = '/etc/systemd/system/fermi-runner.service.d'
+		const harness = { name: 'hbar-linux-x64.tar.gz', sha256: 'e'.repeat(64), version: '2.1.0' }
+		for (const route of ['claude', 'codex', 'grok', 'antigravity']) {
+			const script = userData({
+				route,
+				harness,
+				claudeModel: 'claude-opus-4-6[1m]',
+				antigravityModel: 'gemini-4-neon',
+			})
+			const lines = script.split('\n')
+			const dropIn = lines.indexOf(
+				`mkdir -p ${dir} && printf '[Service]\\nOOMPolicy=continue\\n' > ${dir}/oom-policy.conf || true`,
+			)
+			const reload = lines.indexOf('systemctl daemon-reload || true')
+			const shutdown = lines.findIndex((l) => l.startsWith('shutdown -h +'))
+			expect(shutdown).toBeGreaterThan(-1)
+			expect(dropIn).toBeGreaterThan(shutdown)
+			expect(reload).toBe(dropIn + 1)
+			expect(reload).toBeLessThan(
+				lines.findIndex((l) => l.startsWith('systemctl start fermi-runner')),
+			)
+			expect(new TextEncoder().encode(script).byteLength).toBeLessThan(16_384)
+		}
+	})
+
 	it('the Colab boot has no systemctl call', () => {
 		const script = colabBootScript({
 			boxId: 'box-test',
@@ -99,6 +125,7 @@ describe('runner boot pin (#34)', () => {
 			runnerPin: PIN,
 		})
 		expect(script).not.toContain('systemctl')
+		expect(script).not.toContain('OOMPolicy')
 	})
 
 	it('dispatchProvision refuses launch when the runner pin is unset', async () => {
