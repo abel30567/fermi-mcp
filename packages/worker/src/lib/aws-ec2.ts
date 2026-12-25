@@ -108,10 +108,32 @@ export async function isInstanceTerminated(
 	return { confirmed: state === 'shutting-down' || state === 'terminated', state }
 }
 
+export interface FleetInstance {
+	id: string
+	/** EC2 LaunchTime in epoch ms; null when missing or unreadable. */
+	launchedAt: number | null
+}
+
+/** Pairs each instanceId with the launchTime before the next instanceId, so an
+ * instance without one never borrows its neighbour's. */
+function parseInstances(body: string): FleetInstance[] {
+	return body
+		.split(/(?=<instanceId>)/)
+		.slice(1)
+		.map((chunk) => {
+			const launchedAt = Date.parse(pickXml(chunk, 'launchTime') ?? '')
+			return {
+				id: pickXml(chunk, 'instanceId') ?? '',
+				launchedAt: Number.isNaN(launchedAt) ? null : launchedAt,
+			}
+		})
+		.filter((i) => i.id)
+}
+
 export async function listFleetInstances(
 	creds: AwsCreds,
 	region: string,
-): Promise<{ ok: boolean; instanceIds: string[]; error?: string }> {
+): Promise<{ ok: boolean; instances: FleetInstance[]; error?: string }> {
 	const res = await ec2Query(creds, region, 'DescribeInstances', {
 		'Filter.1.Name': 'tag:fermi-fleet',
 		'Filter.1.Value.1': 'true',
@@ -122,9 +144,9 @@ export async function listFleetInstances(
 	if (!res.ok) {
 		return {
 			ok: false,
-			instanceIds: [],
+			instances: [],
 			error: pickXml(res.body, 'Message') ?? `ec2_http_${res.status}`,
 		}
 	}
-	return { ok: true, instanceIds: pickXmlAll(res.body, 'instanceId') }
+	return { ok: true, instances: parseInstances(res.body) }
 }
