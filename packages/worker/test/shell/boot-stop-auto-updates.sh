@@ -6,7 +6,7 @@
 set -u
 cd "$(dirname "$0")/../.."
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 1
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/root/etc"
 fail=0
