@@ -166,10 +166,16 @@ export async function activeBoxCounts(db: D1Database): Promise<Record<string, nu
 
 /** Reaper-scope queries: UNBOUNDED and status-filtered. The 2026-09-06 review
  * showed LIMIT windows filling with destroyed rows, emptying the live set and
- * turning the orphan sweep into a fleet massacre. Never LIMIT these. */
+ * turning the orphan sweep into a fleet massacre. Never LIMIT these.
+ *
+ * They run every five minutes, so they must not scan (#118). SQLite uses no index
+ * for `!=`; the two ranges below mean the same and use boxes_status. Do not list
+ * the live statuses instead: a status added later would be missing from the result. */
+const BOX_NOT_DESTROYED = "(status < 'destroyed' OR status > 'destroyed')"
+
 export async function listActiveBoxes(db: D1Database): Promise<BoxRow[]> {
 	const { results } = await db
-		.prepare("SELECT * FROM boxes WHERE status != 'destroyed'")
+		.prepare(`SELECT * FROM boxes WHERE ${BOX_NOT_DESTROYED}`)
 		.all<BoxRow>()
 	return results
 }
@@ -177,10 +183,9 @@ export async function listActiveBoxes(db: D1Database): Promise<BoxRow[]> {
 export async function listReaperAgents(db: D1Database): Promise<CloudAgentRow[]> {
 	const { results } = await db
 		.prepare(
-			`SELECT ca.* FROM cloud_agents ca
-			 WHERE ca.status IN ('launching','running','waiting_human')
-			    OR (ca.box_id IS NOT NULL AND EXISTS (
-			         SELECT 1 FROM boxes b WHERE b.box_id = ca.box_id AND b.status != 'destroyed'))`,
+			`SELECT * FROM cloud_agents
+			 WHERE status IN ('launching','running','waiting_human')
+			    OR box_id IN (SELECT box_id FROM boxes WHERE ${BOX_NOT_DESTROYED})`,
 		)
 		.all<CloudAgentRow>()
 	return results
