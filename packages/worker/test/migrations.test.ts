@@ -42,4 +42,24 @@ describe('migrations', () => {
 		}>()
 		expect(row?.n).toBe(0)
 	})
+
+	it.each([
+		[
+			'SELECT * FROM cloud_agents ORDER BY created_at DESC LIMIT 50',
+			'SCAN cloud_agents USING INDEX cloud_agents_created',
+		],
+		[
+			'SELECT COALESCE(SUM(cost_usd), 0) AS total FROM cloud_agents WHERE created_at >= 1',
+			'SEARCH cloud_agents USING COVERING INDEX cloud_agents_created (created_at>?)',
+		],
+		[
+			'SELECT * FROM boxes ORDER BY created_at DESC LIMIT 50',
+			'SCAN boxes USING INDEX boxes_created',
+		],
+	])('reads the fleet by created_at through an index: %s', async (sql, plan) => {
+		const { results } = await env.FERMI_DB.prepare(`EXPLAIN QUERY PLAN ${sql}`).all<{
+			detail: string
+		}>()
+		expect(results.map((r) => r.detail)).toEqual([plan])
+	})
 })
