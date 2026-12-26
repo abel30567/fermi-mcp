@@ -13,6 +13,7 @@ import {
 	launchCloudAgent,
 } from '../src/lib/fleet-launch.ts'
 import {
+	LIST_PROMPT_CHARS,
 	createCloudAgent,
 	getBox,
 	getCloudAgent,
@@ -103,6 +104,53 @@ describe('fleet-store', () => {
 
 		expect(await listCloudAgents(env.FERMI_DB, { status: 'done' })).toHaveLength(1)
 		expect(await listCloudAgents(env.FERMI_DB, { status: 'running' })).toHaveLength(0)
+	})
+
+	it('lists only the start of each prompt and leaves every other column as stored (#120)', async () => {
+		const long = `repo owner/name ${'é'.repeat(20_000)}`
+		for (const [id, prompt] of [
+			['ca_long', long],
+			['ca_short', 'build the thing'],
+		]) {
+			await createCloudAgent(env.FERMI_DB, {
+				id,
+				queue: `agent:${id}`,
+				prompt,
+				proofContract: 'x'.repeat(1000),
+				budgetUsd: 5,
+				account: 'alt',
+			})
+		}
+		const full = await getCloudAgent(env.FERMI_DB, 'ca_long')
+		expect(full?.prompt).toBe(long)
+		for (const opts of [{}, { status: 'launching' as const }]) {
+			const rows = await listCloudAgents(env.FERMI_DB, opts)
+			expect(rows).toHaveLength(2)
+			expect(rows.find((r) => r.id === 'ca_long')).toEqual({
+				...full,
+				prompt: long.slice(0, LIST_PROMPT_CHARS),
+			})
+			expect(rows.find((r) => r.id === 'ca_short')).toEqual(
+				await getCloudAgent(env.FERMI_DB, 'ca_short'),
+			)
+		}
+	})
+
+	it('lists every column of the cloud_agents table (#120)', async () => {
+		await createCloudAgent(env.FERMI_DB, {
+			id: 'ca_columns',
+			queue: 'agent:ca_columns',
+			prompt: 'build the thing',
+			proofContract: 'proof',
+		})
+		const { results } = await env.FERMI_DB.prepare('PRAGMA table_info(cloud_agents)').all<{
+			name: string
+		}>()
+		const columns = results.map((c) => c.name)
+		for (const opts of [{}, { status: 'launching' as const }]) {
+			const [row] = await listCloudAgents(env.FERMI_DB, opts)
+			expect(Object.keys(row)).toEqual(columns)
+		}
 	})
 })
 

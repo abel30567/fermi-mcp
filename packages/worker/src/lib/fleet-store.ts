@@ -312,6 +312,39 @@ export async function withBoxHeartbeat(
 	return { ...row, last_heartbeat_at: box?.last_heartbeat_at ?? null }
 }
 
+/** Characters of each prompt that the list returns; `getCloudAgent` returns all of it. */
+export const LIST_PROMPT_CHARS = 400
+
+// Every cloud_agents column in table order; a test compares them with the table.
+const LIST_COLUMNS = [
+	'id',
+	'box_id',
+	'task_id',
+	'queue',
+	'status',
+	'route',
+	'prompt',
+	'proof_contract',
+	'budget_usd',
+	'ttl_seconds',
+	'cost_usd',
+	'exit_reason',
+	'artifacts_prefix',
+	'created_at',
+	'started_at',
+	'ended_at',
+	'inference_usd',
+	'instance_type',
+	'last_working_event_at',
+	'restart_count',
+	'account',
+] as const satisfies readonly (keyof CloudAgentRow)[]
+
+const LIST_SELECT = LIST_COLUMNS.map((c) =>
+	c === 'prompt' ? `substr(prompt, 1, ${LIST_PROMPT_CHARS}) AS prompt` : c,
+).join(', ')
+
+/** Newest agents first, with only the start of each prompt: full ones made the list 1 MB (#120). */
 export async function listCloudAgents(
 	db: D1Database,
 	opts: { status?: CloudAgentRow['status']; limit?: number } = {},
@@ -319,13 +352,15 @@ export async function listCloudAgents(
 	const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100)
 	if (opts.status) {
 		const { results } = await db
-			.prepare('SELECT * FROM cloud_agents WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2')
+			.prepare(
+				`SELECT ${LIST_SELECT} FROM cloud_agents WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2`,
+			)
 			.bind(opts.status, limit)
 			.all<CloudAgentRow>()
 		return results
 	}
 	const { results } = await db
-		.prepare('SELECT * FROM cloud_agents ORDER BY created_at DESC LIMIT ?1')
+		.prepare(`SELECT ${LIST_SELECT} FROM cloud_agents ORDER BY created_at DESC LIMIT ?1`)
 		.bind(limit)
 		.all<CloudAgentRow>()
 	return results
