@@ -840,13 +840,20 @@ describe('old-runner guard for tasks with an effort (#104) or a harness (#125)',
 		}
 	})
 
-	it('hands a grok-build task to a runner that declares it, and still guards its effort', async () => {
-		const task = await seedBoxAndAgent({ harness: 'grok-build', effort: 'high' })
-		const supports = ['effort', 'harness:grok-build']
-		expect(await poll({ supports })).toMatchObject({ task: { id: task.id }, resumed: false })
-		expect(await poll({ supports })).toMatchObject({ task: { id: task.id }, resumed: true })
-		expect((await poll({ supports: ['harness:grok-build'] })).task).toBeNull()
-		await expectFailedAndReleased(task.id)
+	it('hands a grok-build task out while the runner declares all it needs, resumed too', async () => {
+		for (const [supports, reason] of [
+			[['effort'], 'runner_lacks_harness_support'],
+			[['harness:grok-build'], REASON],
+		] as const) {
+			await clearFleet()
+			await clearTasks()
+			const task = await seedBoxAndAgent({ harness: 'grok-build', effort: 'high' })
+			const both = { supports: ['effort', 'harness:grok-build'] }
+			expect(await poll(both)).toMatchObject({ task: { id: task.id }, resumed: false })
+			expect(await poll(both)).toMatchObject({ task: { id: task.id }, resumed: true })
+			expect((await poll({ supports })).task).toBeNull()
+			await expectFailedAndReleased(task.id, reason)
+		}
 	})
 
 	it('the old runner is not left looping: later calls change nothing and the reaper revokes the box', async () => {
