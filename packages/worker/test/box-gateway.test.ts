@@ -722,7 +722,7 @@ describe('box inference-auth writeback', () => {
 	})
 })
 
-describe('old-runner guard for tasks with an effort (#104)', () => {
+describe('old-runner guard for tasks with an effort (#104) or a harness (#125)', () => {
 	const REASON = 'runner_lacks_effort_support'
 	type Poll = { ok: boolean; task: { id: string } | null; resumed: boolean; control: unknown[] }
 	const poll = async (body: unknown = {}) =>
@@ -755,14 +755,14 @@ describe('old-runner guard for tasks with an effort (#104)', () => {
 		releases.length = 0
 	})
 
-	async function expectFailedAndReleased(taskId: string) {
+	async function expectFailedAndReleased(taskId: string, reason = REASON) {
 		expect(await getCloudAgent(env.FERMI_DB, AGENT_ID)).toMatchObject({
 			status: 'failed',
-			exit_reason: REASON,
+			exit_reason: reason,
 			ended_at: expect.any(Number),
 		})
 		const [row] = await listTasks(env.FERMI_DB, { queue: QUEUE })
-		expect(row).toMatchObject({ id: taskId, status: 'failed', result: REASON })
+		expect(row).toMatchObject({ id: taskId, status: 'failed', result: reason })
 		expect((await getBox(env.FERMI_DB, 'box-1'))?.status).toBe('offline')
 	}
 
@@ -819,6 +819,34 @@ describe('old-runner guard for tasks with an effort (#104)', () => {
 			expect((await poll(body)).task?.id).toBe(task.id)
 			expect((await getCloudAgent(env.FERMI_DB, AGENT_ID))?.status).toBe('running')
 		}
+	})
+
+	it('fails a grok-build task when the runner does not declare that harness', async () => {
+		const reason = 'runner_lacks_harness_support'
+		for (const [payload, supports] of [
+			[{}, undefined],
+			[{}, ['effort', 'grok-build']],
+			[{}, 'harness:grok-build'],
+			[{ effort: 'high' }, ['effort']],
+		]) {
+			await clearFleet()
+			await clearTasks()
+			releases.length = 0
+			const task = await seedBoxAndAgent({ harness: 'grok-build', ...(payload as object) })
+			const res = await handleBoxPoll(req('/box/poll', { supports }), spyEnv)
+			expect(await res.json()).toEqual({ ok: true, task: null, resumed: false, control: [] })
+			await expectFailedAndReleased(task.id, reason)
+			expect(releases).toEqual([AGENT_ID])
+		}
+	})
+
+	it('hands a grok-build task to a runner that declares it, and still guards its effort', async () => {
+		const task = await seedBoxAndAgent({ harness: 'grok-build', effort: 'high' })
+		const supports = ['effort', 'harness:grok-build']
+		expect(await poll({ supports })).toMatchObject({ task: { id: task.id }, resumed: false })
+		expect(await poll({ supports })).toMatchObject({ task: { id: task.id }, resumed: true })
+		expect((await poll({ supports: ['harness:grok-build'] })).task).toBeNull()
+		await expectFailedAndReleased(task.id)
 	})
 
 	it('the old runner is not left looping: later calls change nothing and the reaper revokes the box', async () => {

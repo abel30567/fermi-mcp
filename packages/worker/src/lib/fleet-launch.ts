@@ -1,6 +1,8 @@
 import { fleetRelease, fleetReserve } from '../do/fleet-do.ts'
 import {
 	type FleetConfig,
+	GROK_HARNESSES,
+	type GrokHarness,
 	accruedCostUsd,
 	getFleetConfig,
 	monthSpendUsd,
@@ -21,7 +23,7 @@ import { enqueueTask } from './task-store.ts'
 export const EFFORT_LEVELS = ['low', 'medium', 'high'] as const
 export type EffortLevel = (typeof EFFORT_LEVELS)[number]
 
-/** Routes whose harness takes an effort level (#104). */
+/** Routes whose harness takes an effort level (#104); `grok` does with grok-build only (#125). */
 const EFFORT_ROUTES = ['claude', 'antigravity']
 
 /** First [major, minor] of each Claude family that supports effort; older models ignore the level. */
@@ -61,6 +63,8 @@ export interface LaunchInput {
 	instance_type?: string
 	/** Reasoning effort for the harness (#104); absent = the model's default. */
 	effort?: EffortLevel
+	/** Agent CLI on route `grok` (#125); absent = fleet:config.grok_harness. */
+	harness?: GrokHarness
 }
 
 export type LaunchResult =
@@ -73,7 +77,30 @@ export type LaunchResult =
 			status: string
 			provision: ProvisionOutcome
 			effort?: EffortLevel
+			harness?: GrokHarness
 	  }
+
+/** Refuse an unknown harness, or any on a route other than `grok` (#125). Raw value, as below. */
+function harnessError(input: LaunchInput): Extract<LaunchResult, { ok: false }> | null {
+	if (input.harness === undefined) return null
+	if (!GROK_HARNESSES.includes(input.harness)) {
+		return { ok: false, error: 'invalid_harness', allowed: [...GROK_HARNESSES] }
+	}
+	const route = input.route ?? 'claude'
+	if (route !== 'grok') {
+		return { ok: false, error: 'harness_route_unsupported', route, supported: ['grok'] }
+	}
+	return null
+}
+
+/**
+ * The harness a launch carries: its own, else grok-build when the fleet setting
+ * picks it. The claude-code default stays unnamed, so the payload does not change.
+ */
+function launchHarness(input: LaunchInput, config: FleetConfig): GrokHarness | undefined {
+	if (input.harness !== undefined) return input.harness
+	return input.route === 'grok' && config.grok_harness === 'grok-build' ? 'grok-build' : undefined
+}
 
 /**
  * Refuse an effort the harness would reject or silently ignore (#104). Checks
@@ -83,13 +110,14 @@ export type LaunchResult =
 function effortError(
 	input: LaunchInput,
 	config: FleetConfig,
+	harness: GrokHarness | undefined,
 ): Extract<LaunchResult, { ok: false }> | null {
 	if (input.effort === undefined) return null
 	if (!EFFORT_LEVELS.includes(input.effort)) {
 		return { ok: false, error: 'invalid_effort', allowed: [...EFFORT_LEVELS] }
 	}
 	const route = input.route ?? 'claude'
-	if (!EFFORT_ROUTES.includes(route)) {
+	if (!EFFORT_ROUTES.includes(route) && harness !== 'grok-build') {
 		return { ok: false, error: 'effort_route_unsupported', route, supported: [...EFFORT_ROUTES] }
 	}
 	// The runner treats an empty model as unset, so it falls back here as well.
@@ -139,7 +167,10 @@ export async function launchCloudAgent(env: Env, input: LaunchInput): Promise<La
 	if (config.provider === 'colab' && !input.box_id && !COLAB_ROUTES.has(route)) {
 		return { ok: false, error: 'colab_route_unsupported', route, supported: [...COLAB_ROUTES] }
 	}
-	const badEffort = effortError(input, config)
+	const badHarness = harnessError(input)
+	if (badHarness) return badHarness
+	const harness = launchHarness(input, config)
+	const badEffort = effortError(input, config, harness)
 	if (badEffort) return badEffort
 	const sizing = resolveInstanceType(config, input.instance_type)
 	if (!sizing.ok) return sizing
@@ -186,8 +217,9 @@ export async function launchCloudAgent(env: Env, input: LaunchInput): Promise<La
 			sessions: input.sessions ?? [],
 			repo: input.repo ?? null,
 			branch: input.branch ?? null,
-			// Only when set: a launch without effort keeps today's exact payload.
+			// Only when set: a launch without effort or harness keeps today's exact payload.
 			...(input.effort ? { effort: input.effort } : {}),
+			...(harness ? { harness } : {}),
 		}),
 		queue,
 		parentTaskId: input.parent_task_id,
@@ -219,5 +251,6 @@ export async function launchCloudAgent(env: Env, input: LaunchInput): Promise<La
 		status: created.status,
 		provision,
 		...(input.effort ? { effort: input.effort } : {}),
+		...(harness ? { harness } : {}),
 	}
 }

@@ -11,6 +11,10 @@ import { REF_RE, RUNNER_ENTRY, manifestError, runnerUrl } from './runner-pin.ts'
 export const FLEET_PROVIDERS = ['aws', 'colab', 'colab-with-aws-fallback'] as const
 export type FleetProvider = (typeof FLEET_PROVIDERS)[number]
 
+/** Harnesses a box can run on route `grok` (#125). */
+export const GROK_HARNESSES = ['claude-code', 'grok-build'] as const
+export type GrokHarness = (typeof GROK_HARNESSES)[number]
+
 export interface FleetConfig {
 	/** Where new boxes run (fermi-mcp#99); `colab-with-aws-fallback` uses EC2 when Colab is full. */
 	provider: FleetProvider
@@ -24,6 +28,8 @@ export interface FleetConfig {
 	allowed_instance_types: string[]
 	claude_model: string
 	antigravity_model: string
+	/** Harness for launches on route `grok` that name none (#125). */
+	grok_harness: GrokHarness
 	default_env: string | null
 	mcp_base_url: string | null
 	/** Supply-chain pin for the box-runner boot download (#34); launch refuses when unset. */
@@ -49,6 +55,7 @@ const DEFAULTS: FleetConfig = {
 	allowed_instance_types: ['t3.small', 't3.medium', 't3.large'],
 	claude_model: 'claude-opus-4-6[1m]',
 	antigravity_model: 'gemini-4-neon',
+	grok_harness: 'claude-code',
 	default_env: null,
 	mcp_base_url: null,
 	runner_ref: null,
@@ -125,6 +132,7 @@ export type FleetConfigPatch = Partial<
 		| 'default_ttl_seconds'
 		| 'claude_model'
 		| 'antigravity_model'
+		| 'grok_harness'
 		| 'provider'
 		| 'colab_max_concurrent'
 	>
@@ -159,6 +167,11 @@ export function validateFleetConfigPatch(
 				if (!FLEET_PROVIDERS.includes(v as FleetProvider))
 					return { ok: false, error: `provider must be one of ${FLEET_PROVIDERS.join(', ')}` }
 				patch.provider = v as FleetProvider
+				break
+			case 'grok_harness':
+				if (!GROK_HARNESSES.includes(v as GrokHarness))
+					return { ok: false, error: `grok_harness must be one of ${GROK_HARNESSES.join(', ')}` }
+				patch.grok_harness = v as GrokHarness
 				break
 			case 'max_concurrent':
 			case 'colab_max_concurrent':

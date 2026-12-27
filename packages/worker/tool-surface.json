@@ -1207,7 +1207,15 @@
 						"medium",
 						"high"
 					],
-					"description": "Reasoning effort for the harness; omit for the model's default. Routes claude and antigravity only. On claude the model (this launch's, else the fleet default) must support it: Fable, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+."
+					"description": "Reasoning effort for the harness; omit for the model's default. Routes claude and antigravity, and grok with the grok-build harness only. On claude the model (this launch's, else the fleet default) must support it: Fable, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+."
+				},
+				"harness": {
+					"type": "string",
+					"enum": [
+						"claude-code",
+						"grok-build"
+					],
+					"description": "Agent CLI that runs the task, on route grok only: claude-code, or grok-build (xAI's Grok Build). Omit for the fleet setting grok_harness."
 				},
 				"account": {
 					"type": "string",
