@@ -18,6 +18,7 @@ A **neutrino** is a disposable EC2 box born for one task: it boots, claims its t
   "proof_contract": "{\"kind\":\"artifact\",\"name\":\"out.diff\",\"min_bytes\":1}",
   "route": "claude",          // or "codex" | "grok" | "antigravity"
   "effort": "medium",          // optional: "low" | "medium" | "high"; omit for the model's default
+  // "harness": "grok-build",  // optional, route "grok" only: "claude-code" | "grok-build"
   "budget_usd": 0.25,          // soft cap, EC2 wall-clock only
   "ttl_seconds": 3600,
   "skills": ["github-api"],    // Fermi skills preloaded into the box context
@@ -58,7 +59,9 @@ Cost intuition: a `t3.small` is $0.0208/hr. The 100-agent run (~6 minutes median
 
 Sizing: `t3.small` (2 GiB) is fine for Python-only verifiers and small fixes. Node/TypeScript builders — `tsc` on large repos, type-aware ESLint, jest/vitest, `cdk synth` — OOM-kill the harness there; launch those with `instance_type: "t3.medium"` (4 GiB). The type must be in `allowed_instance_types`, is stored on the agent, and prices its accrual. It also needs a price in `HOURLY_RATES` (`packages/worker/src/lib/fleet-config.ts`): launches and config edits that name a type without one are refused with `instance_type_not_priced`.
 
-Effort: `effort` sets how hard the model reasons, on routes `claude` and `antigravity` only. On `claude` the model that will run (the launch `model`, else the fleet's `claude_model`) must be a Fable model, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+, because Claude Code ignores the level on older ones. Anything else is refused before an agent, task or reservation exists: `invalid_effort`, `effort_route_unsupported` or `effort_model_unsupported`, each with the accepted values. `effort` never changes the route, model or account, and is echoed in the launch result. `POST /admin/fleet/launch` takes the same field and applies the same checks.
+Effort: `effort` sets how hard the model reasons, on routes `claude` and `antigravity`, and on `grok` only with the `grok-build` harness. On `claude` the model that will run (the launch `model`, else the fleet's `claude_model`) must be a Fable model, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+, because Claude Code ignores the level on older ones. Anything else is refused before an agent, task or reservation exists: `invalid_effort`, `effort_route_unsupported` or `effort_model_unsupported`, each with the accepted values. `effort` never changes the route, model or account, and is echoed in the launch result. `POST /admin/fleet/launch` takes the same field and applies the same checks.
+
+Harness on route `grok`: `harness` picks the agent CLI, `claude-code` or `grok-build` (xAI's own Grok Build). Refused before an agent, task or reservation exists: any other value (`invalid_harness`) and any other route (`harness_route_unsupported`). A launch that names none uses the fleet setting `grok_harness` (default `claude-code`), set through `POST /admin/fleet/config` without a deploy; an explicit `harness` always wins. The harness a launch carries is echoed in its result; the `claude-code` default adds nothing to the task or the result.
 
 ## Operating it
 
@@ -119,3 +122,4 @@ Liveness is on the agent record, not in the event log: `last_heartbeat_at` (runn
 | `working: turns=N` then `runner up`, then silence | runner OOM-killed mid-task and restarted (2 GiB box, Node tooling) | runner ≥ f9befad resumes the held task; worker fails older runners as `runner_restarted`; relaunch on `t3.medium` |
 | Agent `running`, box heartbeat stale | runner process died for good | reaper fails it `runner_stalled` within `heartbeat_stale_ms` (10 min) and tears the box down |
 | Agent `failed`, `runner_lacks_effort_support` | launch had an `effort`, but the box's runner did not declare `supports: ["effort"]` when it polled (older pin, or a box prepared before the pin moved) | pin a runner that supports effort and relaunch, or launch without `effort` |
+| Agent `failed`, `runner_lacks_harness_support` | the task asked for `grok-build`, but the box's runner did not declare `supports: ["harness:grok-build"]` when it polled | pin a runner that supports it and relaunch, or launch with `harness: "claude-code"` (fleet-wide: set `grok_harness` back to `claude-code`) |

@@ -49,6 +49,24 @@ async function launch(args: Record<string, unknown> = LAUNCH): Promise<Launched>
 	return resultJson<Launched>(await callApproved(client, 'cloud_agent_launch', args))
 }
 
+async function adminLaunch(body: Record<string, unknown>) {
+	const ctx = createExecutionContext()
+	const res = await worker.fetch(
+		new Request('http://fermi.test/admin/fleet/launch', {
+			method: 'POST',
+			headers: { authorization: 'Bearer fleet-admin' },
+			body: JSON.stringify(body),
+		}),
+		{ ...env, FERMI_BEARER_TOKEN: 'fleet-admin' } as Env,
+		ctx,
+	)
+	await waitOnExecutionContext(ctx)
+	return {
+		status: res.status,
+		body: (await res.json()) as Launched & { effort?: string; harness?: string },
+	}
+}
+
 async function boxIds(): Promise<string[]> {
 	const { results } = await env.FERMI_DB.prepare('SELECT box_id FROM boxes').all<{
 		box_id: string
@@ -164,20 +182,6 @@ describeTool('cloud_agent_launch', () => {
 	})
 
 	it('carries effort into the task and the result, over MCP and the admin endpoint (#104)', async () => {
-		const adminLaunch = async (body: Record<string, unknown>) => {
-			const ctx = createExecutionContext()
-			const res = await worker.fetch(
-				new Request('http://fermi.test/admin/fleet/launch', {
-					method: 'POST',
-					headers: { authorization: 'Bearer fleet-admin' },
-					body: JSON.stringify(body),
-				}),
-				{ ...env, FERMI_BEARER_TOKEN: 'fleet-admin' } as Env,
-				ctx,
-			)
-			await waitOnExecutionContext(ctx)
-			return { status: res.status, body: (await res.json()) as Launched & { effort?: string } }
-		}
 		const viaMcp = await launch({ ...LAUNCH, effort: 'medium' })
 		const viaAdmin = await adminLaunch({ ...LAUNCH, effort: 'medium' })
 		expect(viaAdmin.status).toBe(200)
@@ -200,6 +204,34 @@ describeTool('cloud_agent_launch', () => {
 			})
 		}
 		expect(await ledger()).toEqual(before)
+		const { results } = await env.FERMI_DB.prepare('SELECT id FROM cloud_agents').all()
+		expect(results).toHaveLength(2)
+	})
+
+	it('carries a grok harness over MCP and the admin endpoint; a refusal reserves nothing (#125)', async () => {
+		const grok = { ...LAUNCH, route: 'grok', harness: 'grok-build' }
+		const viaAdmin = await adminLaunch(grok)
+		expect(viaAdmin.status).toBe(200)
+		for (const launched of [await launch(grok), viaAdmin.body]) {
+			expect(launched).toMatchObject({ ok: true, harness: 'grok-build' })
+			const task = await env.FERMI_DB.prepare('SELECT payload FROM tasks WHERE id = ?1')
+				.bind(launched.task_id)
+				.first<{ payload: string }>()
+			expect(JSON.parse(task?.payload ?? '{}').harness).toBe('grok-build')
+		}
+
+		const fleetDo = env.FLEET_DO.get(env.FLEET_DO.idFromName('global'))
+		const ledger = async () => (await fleetDo.fetch('https://do/state')).json()
+		const before = await ledger()
+		for (const [body, error] of [
+			[{ ...grok, harness: 'other' }, 'invalid_harness'],
+			[{ ...grok, route: 'codex' }, 'harness_route_unsupported'],
+			[{ ...grok, harness: 'claude-code', effort: 'low' }, 'effort_route_unsupported'],
+		] as const) {
+			expect(await adminLaunch(body)).toMatchObject({ status: 409, body: { ok: false, error } })
+		}
+		expect(await ledger()).toEqual(before)
+		expect(await boxIds()).toEqual([])
 		const { results } = await env.FERMI_DB.prepare('SELECT id FROM cloud_agents').all()
 		expect(results).toHaveLength(2)
 	})
