@@ -336,8 +336,9 @@ export async function handleBoxInferenceAuth(request: Request, env: Env): Promis
 
 /**
  * The stored xAI login with access that outlasts the agent, renewed first if
- * needed, and without the refresh token (#122). The box runner reports only
- * `error`, so that names the cause.
+ * needed, and without the refresh token (#122). The box runner writes only
+ * `error` to the box's own log, so that names the cause; the agent record does
+ * not get it.
  */
 async function grokLoginForAgent(
 	env: Env,

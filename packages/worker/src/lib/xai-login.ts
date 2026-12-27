@@ -91,7 +91,11 @@ export function xaiLoginForBox(value: string): string {
 }
 
 class RenewalError extends Error {
-	constructor(readonly cause: XaiFailure | 'invalid_grant') {
+	constructor(
+		readonly cause: XaiFailure | 'invalid_grant',
+		/** xAI clearly issued nothing, so the refresh token is still good. */
+		readonly nothingIssued = false,
+	) {
 		super(cause)
 	}
 }
@@ -154,7 +158,9 @@ async function requestRenewal(
 	})
 	if (status !== 200) {
 		const refused = status < 500 && body.error === 'invalid_grant'
-		throw new RenewalError(refused ? 'invalid_grant' : 'provider_error')
+		if (refused) throw new RenewalError('invalid_grant')
+		// A 5xx may follow a spent token (a 504, say); a redirect or a 4xx does not.
+		throw new RenewalError('provider_error', status >= 300 && status < 500)
 	}
 	const accessToken = text(body.access_token)
 	if (!accessToken) throw new RenewalError('bad_provider_answer')
@@ -230,9 +236,9 @@ export async function renewXaiLogin(env: Env, storage: DurableObjectStorage): Pr
 		storage.put<LoginMark>(MARK_KEY, { version, cause, retry_at: retryAt })
 	const login = parseLogin(stored.value)
 	const soon = Date.now() + RETRY_PAUSE_MS
-	// Once the token was sent and no answer came, xAI may have used it up, and
-	// sending it again could cancel the access running agents still hold. So the
-	// next attempt waits until that access has ended.
+	// Once the token was sent and xAI did not clearly turn it down, it may be used
+	// up, and sending it again could cancel the access running agents still hold.
+	// So the next attempt waits until that access has ended.
 	const afterAccessEnds = Math.max(soon, xaiAccessExpiry(stored.value))
 	let sent = false
 	let renewed: RenewedLogin
@@ -258,7 +264,7 @@ export async function renewXaiLogin(env: Env, storage: DurableObjectStorage): Pr
 				refused: { notified: false },
 			})
 		}
-		await setMark(err.cause, sent ? afterAccessEnds : soon)
+		await setMark(err.cause, sent && !err.nothingIssued ? afterAccessEnds : soon)
 		console.warn(`xai login: renewal failed (${err.cause})`)
 		return { state: 'failed', cause: err.cause }
 	}

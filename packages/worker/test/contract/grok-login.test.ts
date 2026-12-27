@@ -148,6 +148,12 @@ const endPause = () =>
 		await state.storage.put('xai_login_mark', { ...mark, retry_at: 0 })
 	})
 
+/** Move the clock on; the mock is undone after each test. */
+const passTime = (ms: number) => {
+	const real = Date.now.bind(Date)
+	vi.spyOn(Date, 'now').mockImplementation(() => real() + ms)
+}
+
 let logged: string[] = []
 
 beforeEach(async () => {
@@ -366,6 +372,54 @@ describe('grok login renewal', () => {
 		expect(seen).toHaveLength(1)
 		await endPause()
 		expect((await ask(boxId)).login?.access_token).toBe('fake-access-new')
+	})
+
+	it.each([
+		[429, {}],
+		[400, { error: 'invalid_client' }],
+		[307, {}],
+	])('asks again a minute after a %i, which issued no token', async (rejection, data) => {
+		await store(login(4 * HOUR))
+		let first = true
+		const seen = onRenewal(() => {
+			if (!first) return { statusCode: 200, data: answer() }
+			first = false
+			return { statusCode: rejection, data }
+		})
+		const boxId = await seedBox()
+		const failed = { status: 503, error: 'xai_login_unavailable: provider_error' }
+		expect(await ask(boxId)).toMatchObject(failed)
+		expect(await ask(boxId)).toMatchObject(failed)
+		expect(seen).toHaveLength(1)
+		passTime(61_000)
+		expect((await ask(boxId)).login?.access_token).toBe('fake-access-new')
+		expect(seen).toHaveLength(2)
+	})
+
+	it.each([500, 503, 504])('does not ask again a minute after a %i', async (statusCode) => {
+		await store(login(4 * HOUR))
+		const seen = onRenewal(() => ({ statusCode }))
+		const boxId = await seedBox()
+		const failed = { status: 503, error: 'xai_login_unavailable: provider_error' }
+		expect(await ask(boxId)).toMatchObject(failed)
+		passTime(61_000)
+		expect(await ask(boxId)).toMatchObject(failed)
+		expect(seen).toHaveLength(1)
+	})
+
+	it('a restart while xAI has the token does not send it again', async () => {
+		await store(login(HOUR))
+		const seen = onRenewal(() => ({ statusCode: 200, data: answer() }), 500)
+		const boxId = await seedBox()
+		const interrupted = { status: 503, error: 'xai_login_unavailable: interrupted' }
+		const pending = ask(boxId)
+		await vi.waitFor(() => expect(seen).toHaveLength(1))
+		await runInDurableObject(loginObject(), (_o, state) => state.abort()).catch(() => {})
+		expect(await pending).toMatchObject(interrupted)
+
+		expect(await ask(boxId)).toMatchObject(interrupted)
+		expect(seen).toHaveLength(1)
+		expect((await storedLogin()).refresh_token).toBe('fake-refresh-old')
 	})
 
 	it.each([
