@@ -722,3 +722,152 @@ describe('launch effort (#104)', () => {
 		}
 	})
 })
+
+describe('grok harness choice (#125)', () => {
+	const base = {
+		prompt: 'build feature X end to end',
+		proof_contract: '{"kind":"artifact","name":"out.txt","min_bytes":1}',
+	}
+	const ROUTES = ['claude', 'codex', 'grok', 'antigravity']
+	const PLAIN_KEYS = ['ok', 'agent_id', 'queue', 'task_id', 'status', 'provision']
+	const plainPayload = (route: string) =>
+		`{"prompt":"build feature X end to end","proof_contract":"{\\"kind\\":\\"artifact\\",\\"name\\":\\"out.txt\\",\\"min_bytes\\":1}","route":"${route}","model":null,"skills":[],"sessions":[],"repo":null,"branch":null}`
+	/** The admin endpoint hands launchCloudAgent raw JSON, so tests bypass the input type. */
+	const launch = (input: Record<string, unknown>) =>
+		launchCloudAgent(env, { ...base, ...input } as unknown as LaunchInput)
+	/** Launches and returns the answer with the raw payload of the task it made. */
+	const launched = async (input: Record<string, unknown>) => {
+		const res = await launch(input)
+		if (!res.ok) throw new Error(`launch refused: ${res.error}`)
+		const task = await env.FERMI_DB.prepare('SELECT payload FROM tasks WHERE id = ?1')
+			.bind(res.task_id)
+			.first<{ payload: string }>()
+		return { res, payload: task?.payload ?? '' }
+	}
+	const expectNothingCreated = async () => {
+		for (const table of ['tasks', 'cloud_agents', 'boxes']) {
+			const row = await env.FERMI_DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first()
+			expect(row, table).toEqual({ n: 0 })
+		}
+	}
+
+	beforeAll(async () => {
+		await setupFleetSchema()
+		await setupTasksSchema()
+		await setupSecretsSchema()
+	})
+	beforeEach(async () => {
+		await clearFleet()
+		await clearTasks()
+		await clearSecrets()
+		await env.FERMI_KV.delete('fleet:config')
+	})
+
+	it('without a harness, payload and answer are exactly as before on every route', async () => {
+		expect((await getFleetConfig(env)).grok_harness).toBe('claude-code')
+		for (const route of ROUTES) {
+			const { res, payload } = await launched({ route })
+			expect(payload).toBe(plainPayload(route))
+			expect(Object.keys(res)).toEqual(PLAIN_KEYS)
+		}
+	})
+
+	it('carries a named harness in the payload and the answer, changing nothing else', async () => {
+		for (const harness of ['claude-code', 'grok-build']) {
+			const { res, payload } = await launched({ route: 'grok', harness })
+			expect(JSON.parse(payload)).toEqual({ ...JSON.parse(plainPayload('grok')), harness })
+			expect(res).toMatchObject({ harness })
+		}
+	})
+
+	it('refuses an unknown harness or another route before creating anything', async () => {
+		for (const harness of ['hbar', 'Grok-Build', '', null, 1, true, ['grok-build']]) {
+			expect(await launch({ route: 'grok', harness }), JSON.stringify(harness)).toEqual({
+				ok: false,
+				error: 'invalid_harness',
+				allowed: ['claude-code', 'grok-build'],
+			})
+		}
+		for (const route of [undefined, 'claude', 'codex', 'antigravity']) {
+			for (const harness of ['claude-code', 'grok-build']) {
+				expect(await launch({ route, harness })).toEqual({
+					ok: false,
+					error: 'harness_route_unsupported',
+					route: route ?? 'claude',
+					supported: ['grok'],
+				})
+			}
+		}
+		await expectNothingCreated()
+	})
+
+	it('takes effort on route grok only with grok-build', async () => {
+		const { res, payload } = await launched({
+			route: 'grok',
+			harness: 'grok-build',
+			effort: 'high',
+		})
+		expect(res).toMatchObject({ effort: 'high', harness: 'grok-build' })
+		expect(JSON.parse(payload)).toMatchObject({ effort: 'high', harness: 'grok-build' })
+		await clearFleet()
+		await clearTasks()
+
+		for (const harness of [undefined, 'claude-code']) {
+			expect(await launch({ route: 'grok', harness, effort: 'high' })).toEqual({
+				ok: false,
+				error: 'effort_route_unsupported',
+				route: 'grok',
+				supported: ['claude', 'antigravity'],
+			})
+		}
+		expect(await launch({ route: 'grok', harness: 'grok-build', effort: 'max' })).toMatchObject({
+			error: 'invalid_effort',
+		})
+		await expectNothingCreated()
+	})
+
+	it('the fleet setting picks grok-build for plain grok launches; an explicit choice wins', async () => {
+		expect(await updateFleetConfig(env, { grok_harness: 'grok-build' })).toMatchObject({ ok: true })
+		const plain = await launched({ route: 'grok', effort: 'low' })
+		expect(plain.res).toMatchObject({ harness: 'grok-build', effort: 'low' })
+		expect(JSON.parse(plain.payload)).toMatchObject({ harness: 'grok-build', effort: 'low' })
+
+		const explicit = await launched({ route: 'grok', harness: 'claude-code' })
+		expect(explicit.res).toMatchObject({ harness: 'claude-code' })
+		expect(JSON.parse(explicit.payload).harness).toBe('claude-code')
+		expect(await launch({ route: 'grok', harness: 'claude-code', effort: 'low' })).toMatchObject({
+			error: 'effort_route_unsupported',
+		})
+
+		for (const route of ROUTES.filter((r) => r !== 'grok')) {
+			expect((await launched({ route })).payload).toBe(plainPayload(route))
+		}
+
+		// The way back, without a deploy.
+		expect(await updateFleetConfig(env, { grok_harness: 'claude-code' })).toMatchObject({
+			ok: true,
+		})
+		expect((await launched({ route: 'grok' })).payload).toBe(plainPayload('grok'))
+	})
+
+	it('grok_harness accepts only the two harnesses', async () => {
+		const config = await getFleetConfig(env)
+		for (const grok_harness of ['hbar', '', null, 1]) {
+			expect(validateFleetConfigPatch(config, { grok_harness })).toEqual({
+				ok: false,
+				error: 'grok_harness must be one of claude-code, grok-build',
+			})
+		}
+	})
+
+	it('the MCP schema takes the two harnesses and leaves an absent one absent', () => {
+		const schema = z.object(cloudAgentLaunchSchema)
+		expect(schema.parse({ ...base, route: 'grok', harness: 'grok-build' }).harness).toBe(
+			'grok-build',
+		)
+		expect(schema.parse(base)).not.toHaveProperty('harness')
+		for (const harness of ['hbar', null, 1]) {
+			expect(schema.safeParse({ ...base, route: 'grok', harness }).success).toBe(false)
+		}
+	})
+})

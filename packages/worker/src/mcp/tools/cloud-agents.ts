@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { listAgentArtifacts } from '../../channels/box-gateway.ts'
 import { fleetRelease } from '../../do/fleet-do.ts'
-import { getFleetConfig } from '../../lib/fleet-config.ts'
+import { GROK_HARNESSES, getFleetConfig } from '../../lib/fleet-config.ts'
 import { EFFORT_LEVELS, launchCloudAgent } from '../../lib/fleet-launch.ts'
 import {
 	CLAUDE_ACCOUNT_RE,
@@ -65,7 +65,13 @@ export const cloudAgentLaunchSchema = {
 		.enum(EFFORT_LEVELS)
 		.optional()
 		.describe(
-			"Reasoning effort for the harness; omit for the model's default. Routes claude and antigravity only. On claude the model (this launch's, else the fleet default) must support it: Fable, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+.",
+			"Reasoning effort for the harness; omit for the model's default. Routes claude and antigravity, and grok with the grok-build harness only. On claude the model (this launch's, else the fleet default) must support it: Fable, Opus 4.6+, Sonnet 4.6+ or Haiku 5.5+.",
+		),
+	harness: z
+		.enum(GROK_HARNESSES)
+		.optional()
+		.describe(
+			"Agent CLI that runs the task, on route grok only: claude-code, or grok-build (xAI's Grok Build). Omit for the fleet setting grok_harness.",
 		),
 	account: z
 		.string()

@@ -100,13 +100,22 @@ export async function handleBoxHeartbeat(request: Request, env: Env): Promise<Re
 	})
 }
 
-/** Whether a work task's payload asks for an effort level (#104). */
-function taskHasEffort(payload: string): boolean {
+/** Why this runner cannot run the task as asked: its payload needs undeclared support (#104, #125). */
+function missingSupport(payload: string, supports: unknown): string | null {
+	const declared: unknown[] = Array.isArray(supports) ? supports : []
+	let task: { effort?: unknown; harness?: unknown } | null
 	try {
-		return JSON.parse(payload)?.effort !== undefined
+		task = JSON.parse(payload)
 	} catch {
-		return false
+		return null
 	}
+	if (task?.harness === 'grok-build' && !declared.includes('harness:grok-build')) {
+		return 'runner_lacks_harness_support'
+	}
+	if (task?.effort !== undefined && !declared.includes('effort')) {
+		return 'runner_lacks_effort_support'
+	}
+	return null
 }
 
 /**
@@ -115,7 +124,8 @@ function taskHasEffort(payload: string): boolean {
  * the same request). A task this box already holds (runner restarted mid-run,
  * #42/#7) is handed back first with `resumed: true` and a renewed lease.
  * A runner that does not declare `supports: ["effort"]` would ignore the level
- * silently, so a task carrying one is failed instead of handed out (#104).
+ * silently, so a task carrying one is failed instead of handed out (#104). The
+ * same goes for a grok-build task without `supports: ["harness:grok-build"]` (#125).
  */
 export async function handleBoxPoll(request: Request, env: Env): Promise<Response> {
 	const box = await authBox(request, env)
@@ -145,14 +155,13 @@ export async function handleBoxPoll(request: Request, env: Env): Promise<Respons
 	const task =
 		resumed ??
 		(await claimTasks(env.FERMI_DB, { queue, limit: 1, claimedBy: box.box_id, leaseMs }))[0]
-	const supportsEffort = Array.isArray(body.supports) && body.supports.includes('effort')
-	const withheld = task != null && !supportsEffort && taskHasEffort(task.payload)
-	if (withheld) {
-		await failOpenTask(env.FERMI_DB, task.id, 'runner_lacks_effort_support')
+	const withheld = task ? missingSupport(task.payload, body.supports) : null
+	if (task && withheld) {
+		await failOpenTask(env.FERMI_DB, task.id, withheld)
 		await updateCloudAgent(env.FERMI_DB, agentId, {
 			status: 'failed',
 			endedAt: Date.now(),
-			exitReason: 'runner_lacks_effort_support',
+			exitReason: withheld,
 		})
 		const { fleetRelease } = await import('../do/fleet-do.ts')
 		await fleetRelease(env, agentId)
