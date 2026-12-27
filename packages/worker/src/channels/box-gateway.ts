@@ -1,5 +1,5 @@
 import { accruedCostUsd, getFleetConfig } from '../lib/fleet-config.ts'
-import type { BoxRow } from '../lib/fleet-store.ts'
+import type { BoxRow, CloudAgentRow } from '../lib/fleet-store.ts'
 import {
 	antigravityTokenSecretName,
 	claudeTokenSecretName,
@@ -19,9 +19,16 @@ import {
 	failOpenTask,
 	reclaimOwnTask,
 } from '../lib/task-store.ts'
+import {
+	XAI_LOGIN_SECRET,
+	xaiAccessExpiry,
+	xaiLoginForBox,
+	xaiMinLifeMs,
+} from '../lib/xai-login.ts'
 
 // Inference credentials live in Fermi secrets; boxes fetch them at boot and
-// write refreshed OAuth bundles back so rotation never strands the fleet.
+// write refreshed OAuth bundles back so rotation never strands the fleet. The
+// grok bundle is the exception: only the server renews it (#122).
 const ROUTE_SECRETS: Record<string, string[]> = {
 	claude: ['CLAUDE_CODE_OAUTH_TOKEN'],
 	codex: ['CPA_AUTH_CODEX', 'CPA_API_KEY'],
@@ -29,10 +36,9 @@ const ROUTE_SECRETS: Record<string, string[]> = {
 	antigravity: ['AGY_ACP_TOKEN'],
 }
 // The one bundle a box may write back, derived from its mission's route.
-// Routes absent here (claude) have nothing writable.
+// Routes absent here (claude, grok) have nothing writable.
 const ROUTE_WRITABLE_BUNDLE: Record<string, string> = {
 	codex: 'CPA_AUTH_CODEX',
-	grok: 'CPA_AUTH_XAI',
 	antigravity: 'AGY_ACP_TOKEN',
 }
 const MAX_BUNDLE_BYTES = 65_536
@@ -320,7 +326,64 @@ export async function handleBoxInferenceAuth(request: Request, env: Env): Promis
 			{ status: 409 },
 		)
 	}
+	if (agent.route === 'grok') {
+		const login = await grokLoginForAgent(env, agent, values[XAI_LOGIN_SECRET])
+		if (!login.ok) return Response.json(login.body, { status: login.status })
+		values[XAI_LOGIN_SECRET] = login.value
+	}
 	return Response.json({ ok: true, route: agent.route, secrets: values, versions })
+}
+
+/**
+ * The stored xAI login with access that outlasts the agent, renewed first if
+ * needed, and without the refresh token (#122). The box runner reports only
+ * `error`, so that names the cause.
+ */
+async function grokLoginForAgent(
+	env: Env,
+	agent: CloudAgentRow,
+	stored: string,
+): Promise<
+	{ ok: true; value: string } | { ok: false; status: number; body: Record<string, unknown> }
+> {
+	const config = await getFleetConfig(env)
+	let value = stored
+	let cause = 'access_too_short'
+	if (xaiAccessExpiry(value) < Date.now() + xaiMinLifeMs(config.max_ttl_seconds)) {
+		const { ensureXaiLogin } = await import('../do/fleet-do.ts')
+		const renewal = await ensureXaiLogin(env)
+		if (renewal.state === 'refused') {
+			return {
+				ok: false,
+				status: 409,
+				body: {
+					ok: false,
+					error: 'xai_login_refused: invalid_grant',
+					detail: 'xAI refused the stored grok login; the owner must sign in again',
+				},
+			}
+		}
+		if (renewal.state === 'failed') cause = renewal.cause
+		value = (await getSecret(XAI_LOGIN_SECRET, 'app', '', env))?.value ?? ''
+	}
+	// Short of the full margin the access still serves an agent it outlasts.
+	const ttlSeconds = Math.min(
+		agent.ttl_seconds ?? config.default_ttl_seconds,
+		config.max_ttl_seconds,
+	)
+	const agentEnds = agent.created_at + ttlSeconds * 1000
+	if (xaiAccessExpiry(value) <= Math.max(agentEnds, Date.now())) {
+		return {
+			ok: false,
+			status: 503,
+			body: {
+				ok: false,
+				error: `xai_login_unavailable: ${cause}`,
+				detail: 'the stored grok access ends before this agent does and was not renewed',
+			},
+		}
+	}
+	return { ok: true, value: xaiLoginForBox(value) }
 }
 
 /**

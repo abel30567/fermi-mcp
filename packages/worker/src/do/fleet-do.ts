@@ -1,4 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
+import { type XaiRenewal, renewXaiLogin } from '../lib/xai-login.ts'
 
 interface ThrottleWindow {
 	count: number
@@ -55,13 +56,16 @@ export function planReservation(
  * (rate×ttl estimates) and enforces max-concurrent + a reserved-budget ceiling
  * on top of the caller-supplied actual month spend from D1.
  */
-export class FleetDO extends DurableObject {
+export class FleetDO extends DurableObject<Env> {
+	private xaiRenewal: Promise<XaiRenewal> | null = null
+
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url)
 		if (url.pathname === '/reserve') return this.reserve(await request.json())
 		if (url.pathname === '/release') return this.release(await request.json())
 		if (url.pathname === '/state') return Response.json(await this.snapshot())
 		if (url.pathname === '/throttle') return this.throttle(await request.json())
+		if (url.pathname === '/renew-xai-login') return Response.json(await this.renewXaiLogin())
 		return new Response('Not Found', { status: 404 })
 	}
 
@@ -131,6 +135,21 @@ export class FleetDO extends DurableObject {
 		})
 	}
 
+	/**
+	 * One renewal at a time (#122): callers that arrive during one share its
+	 * result. Not blockConcurrencyWhile, which resets the object after 30 s.
+	 */
+	private renewXaiLogin(): Promise<XaiRenewal> {
+		if (!this.xaiRenewal) {
+			this.xaiRenewal = renewXaiLogin(this.env, this.ctx.storage).finally(() => {
+				this.xaiRenewal = null
+			})
+			// A caller that hangs up must not take a half-done renewal with it.
+			this.ctx.waitUntil(this.xaiRenewal.catch(() => {}))
+		}
+		return this.xaiRenewal
+	}
+
 	async snapshot(): Promise<{
 		active: number
 		reserved_usd: number
@@ -193,4 +212,23 @@ export async function throttleHit(
 		body: JSON.stringify({ key, max, window_s: windowS }),
 	})
 	return ((await res.json()) as { allowed: boolean }).allowed
+}
+
+/**
+ * Renew the stored xAI login if its access is too short, on a dedicated FleetDO
+ * instance: the only place that ever sends its refresh token (#122). Without
+ * the binding nothing is renewed, because nothing would keep it to one caller.
+ */
+export async function ensureXaiLogin(env: Env): Promise<XaiRenewal> {
+	const ns = (env as unknown as { FLEET_DO?: DurableObjectNamespace }).FLEET_DO
+	try {
+		if (!ns) throw new Error('FLEET_DO unbound')
+		const res = await ns
+			.get(ns.idFromName('xai-login'))
+			.fetch('https://do/renew-xai-login', { method: 'POST' })
+		return (await res.json()) as XaiRenewal
+	} catch {
+		console.warn('xai login: the renewal did not finish')
+		return { state: 'failed', cause: 'interrupted' }
+	}
 }
