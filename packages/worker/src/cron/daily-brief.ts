@@ -1,6 +1,4 @@
-import { sendSlackMessage } from '../channels/slack.ts'
-import { sendTelegramMessage } from '../channels/telegram.ts'
-import { sendWhatsAppMessage } from '../channels/whatsapp.ts'
+import { sendOwnerNotice } from '../channels/owner-notice.ts'
 
 export async function handleDailyBrief(env: Env) {
 	const oneDayAgo = Date.now() - 86_400_000
@@ -44,20 +42,6 @@ export async function handleDailyBrief(env: Env) {
 		return
 	}
 
-	const briefText = `Daily Brief:\n${summary}`
-
 	// Post to configured channel
-	const channel = (await env.FERMI_KV.get('config:daily_brief:channel')) || 'tg'
-	const chatId = await env.FERMI_KV.get('config:daily_brief:chat_id')
-
-	if (channel === 'tg' && chatId) {
-		await sendTelegramMessage(env, chatId, briefText)
-	} else if (channel === 'wa' && chatId) {
-		await sendWhatsAppMessage(env, chatId, briefText)
-	} else if (channel === 'slack' || channel === 'sl') {
-		const slackChannel = (await env.FERMI_KV.get('config:daily_brief:slack_channel')) || chatId
-		if (slackChannel) {
-			await sendSlackMessage(env, slackChannel, briefText)
-		}
-	}
+	await sendOwnerNotice(env, `Daily Brief:\n${summary}`)
 }

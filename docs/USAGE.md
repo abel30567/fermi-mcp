@@ -318,7 +318,8 @@ for the Slack app (Socket Mode + `xapp-` token on the daemon).
 
 The daily brief posts to whichever channel is configured in KV
 (`config:daily_brief:channel`, `config:daily_brief:chat_id`, and for Slack
-`config:daily_brief:slack_channel`).
+`config:daily_brief:slack_channel`). The same chat gets one notice when xAI refuses
+the stored grok login (`CPA_AUTH_XAI`) and you have to sign in again.
 
 ---
 
