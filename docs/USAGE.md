@@ -333,10 +333,36 @@ wrangler secret put MACOS_MCP_URL     # tunnel URL of the Mac MCP server
 wrangler secret put MACOS_MCP_TOKEN   # bearer token the bridge expects
 ```
 
-With these set, the Worker registers 25 `mac_*` tools (shell/AppleScript/JXA, file
+With these set, the Worker registers 27 `mac_*` tools (shell/AppleScript/JXA, file
 ops, a real stealth Chrome, screenshot + OCR, clipboard, keystroke/click, app
 control, notifications). Without them, those tools are simply absent. If the Mac is
 offline, calls return `{ "error": "agent_offline" }` instead of failing the request.
+
+### More than one Mac
+
+`MACOS_MCP_URL` / `MACOS_MCP_TOKEN` are the default Mac. Further Macs go into one optional
+secret, a JSON object from a name you choose to that Mac's connection:
+
+```bash
+wrangler secret put MACOS_MCP_EXTRA_MACS
+# {"second":{"url":"https://second-mac.example.com","token":"<token>"}}
+```
+
+A name matches `^[a-z][a-z0-9-]{0,31}$`; `default` is reserved. Every `mac_*` tool then
+takes an optional `mac`; without it (or with `default`) the call goes to the default Mac:
+
+```jsonc
+mac_list({})  // { macs: [{ name, default, configured, online }, ...] }
+mac_shell({ command: "uptime", mac: "second" })
+```
+
+- A call never falls back to another Mac. `unknown_mac` (no such name),
+  `mac_not_configured` (no usable url or token) and `wrong_mac` (browser session of another
+  Mac) are answered before an approval is asked for and before anything is sent.
+- Browser session ids of an extra Mac look like `second:<id>`. Pass them back unchanged,
+  together with the same `mac`.
+- The `pending_approval` answer names the Mac in `target` and in its prompt. An approval for
+  one Mac is refused on another. The audit row stores the name in its `target` column.
 
 Use this lane when a site blocks datacentre IPs/headless browsers and you need a real
 hardware fingerprint and residential network.
@@ -463,7 +489,8 @@ single-use (redeemed atomically). Re-invoke the same tool with `approval_token` 
 |---------|--------------|
 | `search` returns `offline: true` | Workers AI embeddings unavailable; the semantic lane fell back to the hash embedding. Keyword/FTS results still return. |
 | `mac_*` tools missing | `MACOS_MCP_URL` not set, so the bridge isn't registered. |
-| `mac_*` returns `agent_offline` | The Mac bridge is unreachable; check the tunnel and `MACOS_MCP_TOKEN`. |
+| `mac_*` returns `agent_offline` | The Mac named in `mac` is unreachable; check its tunnel and token (`mac_list` shows which Macs are online). |
+| `mac_*` returns `unknown_mac` for a Mac you added | `MACOS_MCP_EXTRA_MACS` is not valid JSON, or the name does not match `^[a-z][a-z0-9-]{0,31}$`. |
 | `pending_approval` on every call | Expected for high-risk tools — re-invoke with the returned `approval_token`. |
 | Admin endpoint returns 401 | Missing or wrong `Authorization: Bearer $FERMI_BEARER_TOKEN`. |
 | Channels don't respond | `ANTHROPIC_API_KEY` not set, or the webhook isn't pointed at the Worker. |
