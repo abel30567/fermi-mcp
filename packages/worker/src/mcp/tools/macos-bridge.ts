@@ -1,16 +1,101 @@
 import { z } from 'zod'
-import { defineTool } from '../../lib/tool.ts'
+import { type ToolDef, type ToolTarget, defineTool } from '../../lib/tool.ts'
 import type { FermiMCP } from '../index.ts'
 
+const DEFAULT_MAC = 'default'
+const MAC_NAME = /^[a-z][a-z0-9-]{0,31}$/
+const HEALTH_TIMEOUT_MS = 3000
+
+interface Mac {
+	name: string
+	url?: string
+	token?: string
+}
+
+type ToolContent = { content: Array<{ type: 'text'; text: string }> }
+
+/** An http(s) base URL without a trailing slash; undefined when fetch could not use it. */
+function usableUrl(value: unknown): string | undefined {
+	let url: URL
+	try {
+		url = new URL(value as string)
+	} catch {
+		return undefined
+	}
+	if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
+	if (url.username || url.password || url.search || url.hash) return undefined
+	return url.href.replace(/\/+$/, '')
+}
+
+/** A token that fits in a header: fetch quotes an invalid header value in its error. */
+function usableToken(value: unknown): string | undefined {
+	return typeof value === 'string' && /^[\x21-\x7e]+$/.test(value) ? value : undefined
+}
+
+/**
+ * The default Mac first, then the entries of MACOS_MCP_EXTRA_MACS. A malformed secret
+ * adds no Mac and is never reported with its content; an entry with a bad url or token
+ * stays listed without it.
+ */
+function listMacs(env: Env): Mac[] {
+	const macs: Mac[] = [{ name: DEFAULT_MAC, url: env.MACOS_MCP_URL, token: env.MACOS_MCP_TOKEN }]
+	let extra: unknown
+	try {
+		extra = JSON.parse(env.MACOS_MCP_EXTRA_MACS ?? '{}')
+	} catch {
+		return macs
+	}
+	if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return macs
+	for (const [name, entry] of Object.entries(extra)) {
+		if (name === DEFAULT_MAC || !MAC_NAME.test(name)) continue
+		macs.push({ name, url: usableUrl(entry?.url), token: usableToken(entry?.token) })
+	}
+	return macs
+}
+
+/** The Mac a browser session id belongs to: `<mac>:<id>`, or a bare id of the default Mac. */
+function splitSessionId(sessionId: string): { mac: string; id: string } {
+	const colon = sessionId.indexOf(':')
+	const mac = sessionId.slice(0, Math.max(colon, 0))
+	if (!MAC_NAME.test(mac)) return { mac: DEFAULT_MAC, id: sessionId }
+	return { mac, id: sessionId.slice(colon + 1) }
+}
+
+/** Names the Mac a call is for, and rejects the call when it cannot go to that Mac. */
+function macTarget(args: Record<string, unknown>, env: Env): ToolTarget {
+	const name = (args.mac as string | undefined) ?? DEFAULT_MAC
+	const reject = (error: string, message: string, extra = {}): ToolTarget => ({
+		name,
+		rejection: { error, mac: name, ...extra, message },
+	})
+
+	const mac = listMacs(env).find((m) => m.name === name)
+	if (!mac) return reject('unknown_mac', `No Mac is named "${name}". mac_list shows the names.`)
+	// The default Mac without a token keeps answering agent_offline from mcpRequest.
+	if (name !== DEFAULT_MAC && (!mac.url || !mac.token)) {
+		return reject('mac_not_configured', `Mac "${name}" has no usable url or token.`)
+	}
+	if (typeof args.session_id === 'string') {
+		const owner = splitSessionId(args.session_id).mac
+		if (owner !== name) {
+			return reject(
+				'wrong_mac',
+				`This browser session belongs to Mac "${owner}", not "${name}". Repeat the call with mac set to "${owner}".`,
+				{ belongs_to: owner },
+			)
+		}
+	}
+	return { name }
+}
+
 async function mcpRequest(
-	env: Env,
+	mac: Mac,
 	method: string,
 	params: Record<string, unknown>,
 	id: number,
 	sessionId?: string,
 ): Promise<{ data: Record<string, unknown>; sessionId?: string }> {
-	const url = env.MACOS_MCP_URL
-	const token = env.MACOS_MCP_TOKEN
+	const { url, token } = mac
 	if (!url || !token) {
 		throw new Error('MACOS_MCP_URL and MACOS_MCP_TOKEN must be configured')
 	}
@@ -28,7 +113,10 @@ async function mcpRequest(
 		body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
 	})
 
-	if (res.status === 401) throw new Error('MacOS MCP auth failed — check MACOS_MCP_TOKEN')
+	if (res.status === 401) {
+		const secret = mac.name === DEFAULT_MAC ? 'MACOS_MCP_TOKEN' : 'MACOS_MCP_EXTRA_MACS'
+		throw new Error(`MacOS MCP auth failed — check ${secret}`)
+	}
 	if (!res.ok) throw new Error(`MacOS MCP returned ${res.status}`)
 
 	const newSessionId = res.headers.get('mcp-session-id') ?? sessionId
@@ -45,13 +133,15 @@ async function mcpRequest(
 	return { data: JSON.parse(dataLine.slice(6)), sessionId: newSessionId }
 }
 
-let cachedSessionId: string | undefined
+// Remote MCP session id per Mac name.
+const cachedSessionIds = new Map<string, string>()
 
-async function getSessionId(env: Env): Promise<string> {
-	if (cachedSessionId) return cachedSessionId
+async function getSessionId(mac: Mac): Promise<string> {
+	const cached = cachedSessionIds.get(mac.name)
+	if (cached) return cached
 
 	const { data, sessionId } = await mcpRequest(
-		env,
+		mac,
 		'initialize',
 		{
 			protocolVersion: '2025-03-26',
@@ -68,9 +158,9 @@ async function getSessionId(env: Env): Promise<string> {
 		throw new Error(`MacOS MCP initialize failed: ${JSON.stringify(data)}`)
 	}
 
-	await mcpRequest(env, 'notifications/initialized', {}, 0, sessionId).catch(() => {})
+	await mcpRequest(mac, 'notifications/initialized', {}, 0, sessionId).catch(() => {})
 
-	cachedSessionId = sessionId
+	cachedSessionIds.set(mac.name, sessionId)
 	return sessionId
 }
 
@@ -78,10 +168,14 @@ export async function callRemoteTool(
 	env: Env,
 	toolName: string,
 	args: Record<string, unknown>,
-): Promise<{ content: Array<{ type: 'text'; text: string }> }> {
+	macName = DEFAULT_MAC,
+): Promise<ToolContent> {
+	const mac = listMacs(env).find((m) => m.name === macName)
+	if (!mac) throw new Error(`No Mac is named "${macName}"`)
+
 	let sessionId: string
 	try {
-		sessionId = await getSessionId(env)
+		sessionId = await getSessionId(mac)
 	} catch (err) {
 		return {
 			content: [
@@ -89,6 +183,7 @@ export async function callRemoteTool(
 					type: 'text' as const,
 					text: JSON.stringify({
 						error: 'agent_offline',
+						mac: mac.name,
 						message: err instanceof Error ? err.message : String(err),
 					}),
 				},
@@ -98,7 +193,7 @@ export async function callRemoteTool(
 
 	try {
 		const { data } = await mcpRequest(
-			env,
+			mac,
 			'tools/call',
 			{ name: toolName, arguments: args },
 			Date.now(),
@@ -141,13 +236,14 @@ export async function callRemoteTool(
 
 		return { content }
 	} catch (err) {
-		cachedSessionId = undefined
+		cachedSessionIds.delete(mac.name)
 		return {
 			content: [
 				{
 					type: 'text' as const,
 					text: JSON.stringify({
 						error: 'agent_offline',
+						mac: mac.name,
 						message: err instanceof Error ? err.message : String(err),
 					}),
 				},
@@ -156,10 +252,103 @@ export async function callRemoteTool(
 	}
 }
 
+/**
+ * Prefix the browser session ids in a reply with the Mac's name. Only the ids MacOSMCP
+ * itself reports are touched (`session_id`, and `sessions[].session_id` of the list): the
+ * other blocks of mac_browser_action hold page data, so there only the id sent counts.
+ */
+function prefixSessionIds(result: ToolContent, mac: string, sentId?: string): ToolContent {
+	const prefix = (entry: Record<string, unknown> | null) => {
+		if (typeof entry?.session_id !== 'string') return false
+		if (sentId !== undefined && entry.session_id !== sentId) return false
+		entry.session_id = `${mac}:${entry.session_id}`
+		return true
+	}
+	return {
+		content: result.content.map((block) => {
+			if (!block.text.includes('"session_id"')) return block
+			try {
+				const reply = JSON.parse(block.text)
+				const list = sentId === undefined && Array.isArray(reply?.sessions) ? reply.sessions : []
+				const changed = [reply, ...list].map(prefix).some(Boolean)
+				return changed ? { ...block, text: JSON.stringify(reply) } : block
+			} catch {
+				return block
+			}
+		}),
+	}
+}
+
+/** Define a tool that MacOSMCP implements under the same name, on the Mac `mac` selects. */
+function defineMacTool<T extends Record<string, z.ZodType>>(
+	agent: FermiMCP,
+	def: Omit<ToolDef<T>, 'handler' | 'target'>,
+) {
+	defineTool(agent, {
+		...def,
+		schema: {
+			...def.schema,
+			mac: z.string().optional().describe('Mac to use, by its mac_list name'),
+		},
+		target: macTarget,
+		handler: async (args, env) => {
+			const { mac = DEFAULT_MAC, ...remoteArgs } = args as Record<string, unknown> & {
+				mac?: string
+			}
+			if (mac === DEFAULT_MAC) return callRemoteTool(env, def.name, remoteArgs)
+
+			let sentId: string | undefined
+			if (typeof remoteArgs.session_id === 'string') {
+				sentId = splitSessionId(remoteArgs.session_id).id
+				remoteArgs.session_id = sentId
+			}
+			const result = await callRemoteTool(env, def.name, remoteArgs, mac)
+			return def.name.startsWith('mac_browser_') ? prefixSessionIds(result, mac, sentId) : result
+		},
+	})
+}
+
+/** GET /health with a short time limit. Any failure only means "not online". */
+async function isOnline(mac: Mac): Promise<boolean> {
+	if (!mac.url || !mac.token) return false
+	try {
+		const res = await fetch(`${mac.url}/health`, {
+			// A redirect is a login page in front of the tunnel, not MacOSMCP.
+			redirect: 'manual',
+			signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+		})
+		await res.body?.cancel()
+		return res.ok
+	} catch {
+		return false
+	}
+}
+
 export function registerMacOSBridgeTools(agent: FermiMCP) {
 	if (!agent.bindings.MACOS_MCP_URL) return
 
 	defineTool(agent, {
+		name: 'mac_list',
+		description:
+			'List the Macs the mac_* tools can use: name (the value for their `mac` argument), whether it is the default, configured and online.',
+		schema: {},
+		scope: ['read'],
+		risk: 'low',
+		mutates: false,
+		handler: async (_args, env) => {
+			const macs = await Promise.all(
+				listMacs(env).map(async (mac) => ({
+					name: mac.name,
+					default: mac.name === DEFAULT_MAC,
+					configured: Boolean(mac.url && mac.token),
+					online: await isOnline(mac),
+				})),
+			)
+			return { content: [{ type: 'text' as const, text: JSON.stringify({ macs }) }] }
+		},
+	})
+
+	defineMacTool(agent, {
 		name: 'mac_shell',
 		description:
 			'[Local Mac] Execute a shell command via /bin/zsh on a local macOS machine. Returns stdout, stderr, and exit code.',
@@ -171,10 +360,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['shell'],
 		risk: 'high',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_shell', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_applescript',
 		description: '[Local Mac] Execute AppleScript via osascript on a local macOS machine.',
 		schema: {
@@ -184,10 +372,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['shell'],
 		risk: 'high',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_applescript', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_jxa',
 		description:
 			'[Local Mac] Execute JavaScript for Automation (JXA) via osascript on a local macOS machine.',
@@ -198,10 +385,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['shell'],
 		risk: 'high',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_jxa', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_file_read',
 		description: '[Local Mac] Read a file from the macOS filesystem.',
 		schema: {
@@ -211,10 +397,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_file_read', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_file_write',
 		description: '[Local Mac] Write content to a file on the macOS filesystem.',
 		schema: {
@@ -225,10 +410,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['write:filesystem'],
 		risk: 'med',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_file_write', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_file_list',
 		description: '[Local Mac] List directory contents on the macOS filesystem.',
 		schema: {
@@ -238,10 +422,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_file_list', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_file_search',
 		description: '[Local Mac] Search for files using macOS Spotlight (mdfind).',
 		schema: {
@@ -251,10 +434,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_file_search', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_file_move',
 		description: '[Local Mac] Move or rename a file on the macOS filesystem.',
 		schema: {
@@ -264,10 +446,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['write:filesystem'],
 		risk: 'med',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_file_move', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_file_delete',
 		description: '[Local Mac] Delete a file by moving it to the macOS Trash.',
 		schema: {
@@ -276,10 +457,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['write:filesystem'],
 		risk: 'med',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_file_delete', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_file_info',
 		description: '[Local Mac] Get metadata about a file on the macOS filesystem.',
 		schema: {
@@ -288,10 +468,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_file_info', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_system_info',
 		description:
 			'[Local Mac] Get system information: hostname, macOS version, CPU, memory, disk, uptime.',
@@ -299,10 +478,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_system_info', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_browser_launch',
 		description:
 			'[Local Mac] Launch a real Chrome browser session with Cloudflare Turnstile bypass on a local macOS machine. Returns session_id.',
@@ -314,10 +492,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['browser:local'],
 		risk: 'high',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_browser_launch', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_browser_action',
 		description:
 			'[Local Mac] Execute actions in a browser session: goto, click, type, select, hover, scrollTo, waitFor, screenshot, extract, evaluate, getCookies, setCookies, wait.',
@@ -331,10 +508,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['browser:local'],
 		risk: 'high',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_browser_action', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_browser_close',
 		description: '[Local Mac] Close a browser session and clean up resources.',
 		schema: {
@@ -343,20 +519,18 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['browser:local'],
 		risk: 'med',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_browser_close', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_browser_list',
 		description: '[Local Mac] List all active browser sessions on the local Mac.',
 		schema: {},
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_browser_list', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_screenshot',
 		description: '[Local Mac] Capture a screenshot. Returns base64 PNG, max 1568px wide.',
 		schema: {
@@ -366,10 +540,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_screenshot', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_screen_ocr',
 		description:
 			'[Local Mac] Capture screenshot and OCR via macOS Vision framework. Returns text lines with clickable screen-point x,y centers.',
@@ -379,10 +552,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_screen_ocr', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_clipboard_get',
 		description: '[Local Mac] Read clipboard contents (text or image as base64).',
 		schema: {
@@ -391,10 +563,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_clipboard_get', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_clipboard_set',
 		description: '[Local Mac] Set clipboard text.',
 		schema: {
@@ -403,10 +574,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['write:clipboard'],
 		risk: 'low',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_clipboard_set', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_notification',
 		description: '[Local Mac] Display a native macOS notification.',
 		schema: {
@@ -417,10 +587,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['write:notification'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_notification', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_open',
 		description: '[Local Mac] Open a file, URL, or application.',
 		schema: {
@@ -430,10 +599,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['shell'],
 		risk: 'med',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_open', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_chrome_open',
 		description:
 			'[Local Mac] Open a URL in plain Chrome on a named persistent profile (no debug port). Drive it with mac_click / mac_keystroke / mac_screen_ocr. Use for sites that flag CDP-driven browsers.',
@@ -444,10 +612,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['browser:local'],
 		risk: 'med',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_chrome_open', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_keystroke',
 		description: '[Local Mac] Simulate keyboard input via AppleScript System Events.',
 		schema: {
@@ -463,10 +630,9 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['shell'],
 		risk: 'high',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_keystroke', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_click',
 		description: '[Local Mac] Click at screen coordinates using cliclick.',
 		schema: {
@@ -479,20 +645,18 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['shell'],
 		risk: 'high',
 		mutates: true,
-		handler: async (args, env) => callRemoteTool(env, 'mac_click', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_app_list',
 		description: '[Local Mac] List currently running applications.',
 		schema: {},
 		scope: ['read'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_app_list', args),
 	})
 
-	defineTool(agent, {
+	defineMacTool(agent, {
 		name: 'mac_app_activate',
 		description: '[Local Mac] Bring an application to the foreground.',
 		schema: {
@@ -501,6 +665,5 @@ export function registerMacOSBridgeTools(agent: FermiMCP) {
 		scope: ['shell'],
 		risk: 'low',
 		mutates: false,
-		handler: async (args, env) => callRemoteTool(env, 'mac_app_activate', args),
 	})
 }

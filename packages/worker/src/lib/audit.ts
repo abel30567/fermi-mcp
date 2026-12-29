@@ -15,11 +15,12 @@ export async function writeAudit(
 		duration_ms?: number
 		result_bytes?: number
 		session_id?: string
+		target?: string
 	},
 ): Promise<void> {
 	await db
 		.prepare(
-			'INSERT INTO audit (ts, tool, args_hash, outcome, risk, approved_by, duration_ms, result_bytes, session_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)',
+			'INSERT INTO audit (ts, tool, args_hash, outcome, risk, approved_by, duration_ms, result_bytes, session_id, target) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)',
 		)
 		.bind(
 			Date.now(),
@@ -31,6 +32,7 @@ export async function writeAudit(
 			entry.duration_ms ?? null,
 			entry.result_bytes ?? null,
 			entry.session_id ?? null,
+			entry.target ?? null,
 		)
 		.run()
 }

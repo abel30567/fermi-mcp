@@ -38,6 +38,8 @@ declare global {
 		SLACK_BRIDGE_SECRET?: string
 		MACOS_MCP_URL?: string
 		MACOS_MCP_TOKEN?: string
+		// JSON object: Mac name -> { url, token }. See src/mcp/tools/macos-bridge.ts.
+		MACOS_MCP_EXTRA_MACS?: string
 		FERMI_PUBLIC_URL?: string
 		SLACK_API_BASE?: string
 		TELEGRAM_API_BASE?: string

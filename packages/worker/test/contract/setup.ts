@@ -17,7 +17,12 @@ beforeAll(async () => {
 	fetchMock
 		.get('http://mac.test')
 		.intercept({ path: /.*/, method: /.*/ })
-		.reply(macBridgeReply)
+		.reply((opts) => macBridgeReply(opts))
+		.persist()
+	fetchMock
+		.get('https://second-mac.example.com')
+		.intercept({ path: /.*/, method: /.*/ })
+		.reply((opts) => macBridgeReply(opts, 'second'))
 		.persist()
 })
 
