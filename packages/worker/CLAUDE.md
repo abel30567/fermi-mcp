@@ -18,6 +18,8 @@ Cover a tool with `describeTool('<name>', ...)` from `test/contract/describe-too
 
 Outbound HTTP is refused unless a test mocks it with `fetchMock`. The macOS bridge (`http://mac.test`) answers 503 by default; install a fake with `setMacBridge()` from `test/contract/fake-mac.ts`. High-risk tools go through `callApproved()` in `test/contract/approval.ts`.
 
+`patches/` (repo root) patches `@cloudflare/vitest-pool-workers`: unpatched, every `SELF.fetch` makes all later ones slower, until tests time out (#129). When you upgrade the package, port the patch or drop it if upstream fixed it; `scripts/vitest-pool-patch.test.mjs` checks the installed copy.
+
 ## Subdirectories
 
 - **src/** — Application source code

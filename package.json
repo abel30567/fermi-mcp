@@ -19,5 +19,8 @@
 		"@cloudflare/workers-types": "^4.20250525.0",
 		"typescript": "^5.8.3",
 		"wrangler": "^4.14.0"
+	},
+	"patchedDependencies": {
+		"@cloudflare/vitest-pool-workers@0.7.8": "patches/@cloudflare%2Fvitest-pool-workers@0.7.8.patch"
 	}
 }
