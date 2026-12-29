@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:test'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { callApproved } from './approval.ts'
 import { describeTool } from './describe-tool.ts'
 import { type MacReply, type MacRequest, setMacBridge } from './fake-mac.ts'
@@ -87,10 +87,13 @@ async function approvals(): Promise<number> {
 	return row?.n ?? -1
 }
 
-beforeEach(async () => {
-	requests = { default: [], second: [] }
+beforeAll(async () => {
 	client = new McpClient()
 	await client.initialize()
+})
+
+beforeEach(async () => {
+	requests = { default: [], second: [] }
 	// The worker's remote sessions outlive a test; a failed call to each Mac drops them.
 	offline('default')
 	offline('second')
@@ -311,8 +314,10 @@ describe('approval and audit', () => {
 		await client.callTool('mac_file_info', { path: '/tmp', mac: 'second' })
 		expect(await audit('mac_file_info')).toEqual([{ outcome: 'denied', target: 'second' }])
 
-		await client.callTool('session_set_mode', { mode: 'plan' })
-		await client.callTool('mac_clipboard_set', { text: 'x', mac: 'second' })
+		const planner = new McpClient()
+		await planner.initialize()
+		await planner.callTool('session_set_mode', { mode: 'plan' })
+		await planner.callTool('mac_clipboard_set', { text: 'x', mac: 'second' })
 		expect(await audit('mac_clipboard_set')).toEqual([{ outcome: 'denied', target: 'second' }])
 		expect(outbound()).toBe(0)
 	})
