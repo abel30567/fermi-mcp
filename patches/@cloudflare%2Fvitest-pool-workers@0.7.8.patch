@@ -1,0 +1,17 @@
+diff --git a/dist/worker/lib/cloudflare/test-internal.mjs b/dist/worker/lib/cloudflare/test-internal.mjs
+index 35e2a230d5a713680917b270de2234999f2943eb..6091679899353c1d30e067f9987a78c7143f6bb5 100644
+--- a/dist/worker/lib/cloudflare/test-internal.mjs
++++ b/dist/worker/lib/cloudflare/test-internal.mjs
+@@ -304,8 +304,11 @@ function importModule(env2, specifier) {
+   });
+ }
+ function createProxyPrototypeClass(superClass, getUnknownPrototypeKey) {
++  // Wrap the prototype once: upstream wraps it again on every construction (every SELF.fetch() and
++  // Durable Object), so each later request walks one more nested Proxy (fermi-mcp #129).
++  let proxied;
+   function Class(...args) {
+-    Class.prototype = new Proxy(Class.prototype, {
++    Class.prototype = proxied ??= new Proxy(Class.prototype, {
+       get(target, key, receiver) {
+         const value = Reflect.get(target, key, receiver);
+         if (value !== void 0) {
