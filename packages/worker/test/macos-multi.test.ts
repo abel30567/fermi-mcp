@@ -1,5 +1,6 @@
 import { applyD1Migrations, env, fetchMock } from 'cloudflare:test'
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import type { z } from 'zod'
 import type { AgentLikeState } from '../src/lib/tool.ts'
 import type { FermiMCP } from '../src/mcp/index.ts'
 import { registerMacOSBridgeTools } from '../src/mcp/tools/macos-bridge.ts'
@@ -37,6 +38,7 @@ const SECRETS = [
 const BROWSER_ID = '11111111-2222-4333-8444-555555555555'
 
 let client: McpClient
+const schemas = new Map<string, z.ZodRawShape>()
 let requests: Record<MacName, MacRequest[]>
 
 const toolCalls = (mac: MacName) =>
@@ -114,7 +116,8 @@ function connect(state: AgentLikeState = {}): McpClient {
 		},
 		state,
 		server: {
-			tool: (name: string, _description: string, _schema: unknown, handler: Handler) => {
+			tool: (name: string, _description: string, schema: z.ZodRawShape, handler: Handler) => {
+				schemas.set(name, schema)
 				handlers.set(name, handler)
 			},
 		},
@@ -165,6 +168,14 @@ afterEach(() => {
 })
 
 describe('mac selector', () => {
+	it('is optional on every mac_* tool and absent from mac_list', () => {
+		const macTools = [...schemas].filter(([name]) => name.startsWith('mac_'))
+		expect(macTools).toHaveLength(27)
+		for (const [name, schema] of macTools) {
+			expect(schema.mac?.isOptional(), name).toBe(name === 'mac_list' ? undefined : true)
+		}
+	})
+
 	it('sends the call to the second Mac with its token and session, without `mac`', async () => {
 		const args = { path: '/tmp/a.txt' }
 		expect(resultJson(await client.callTool('mac_file_read', { ...args, mac: 'second' }))).toEqual({
