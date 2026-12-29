@@ -158,3 +158,100 @@ describe('mac_list', () => {
 		for (const [, init] of fetchSpy.mock.calls) expect(init?.signal).toBeUndefined()
 	})
 })
+
+describe('a failing tool call', () => {
+	const LEAK = `connect to https://${HOST} with ${TOKEN} failed`
+	const PAGE = `<html>Sign in to ${HOST}</html>`
+	const NO_RESULT = { jsonrpc: '2.0', id: 1, detail: LEAK }
+	const RPC_ERROR = { jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'Unknown tool' } }
+	const json = (body: unknown) => async () =>
+		new Response(JSON.stringify(body), { headers: { 'mcp-session-id': 's' } })
+	const fail = async () => {
+		throw new Error(LEAK)
+	}
+	const page = async () => new Response(PAGE, { headers: { 'content-type': 'text/html' } })
+	// A cut-off event: JSON.parse quotes the text in its error.
+	const badEvent = async () => new Response(`data: ${HOST}`)
+	const redirect: Fetch = async (url, init) => {
+		if (init?.redirect !== 'manual') throw new Error(`Too many redirects.${url}`)
+		return new Response(null, { status: 302, headers: { location: `https://${HOST}/login` } })
+	}
+
+	/** Answers one JSON-RPC method with `reply` and the others like a healthy Mac. */
+	const failOn = (method: string, reply: Fetch) =>
+		fetchSpy.mockImplementation((url, init) =>
+			JSON.parse(String(init?.body)).method === method ? reply(url, init) : bridge(url, init),
+		)
+
+	// Remote sessions are cached per name, so every case gets a Mac of its own.
+	let count = 0
+	const callExtra = async () => {
+		const mac = `extra-${++count}`
+		const answer = await tools(JSON.stringify({ [mac]: GOOD }))('mac_app_list', { mac })
+		return { mac, ...answer }
+	}
+
+	const both = ['initialize', 'tools/call'] as const
+	it.each([
+		...both.flatMap((method) => [
+			[method, 'a redirect', redirect, 'MacOS MCP returned 302'] as const,
+			[method, 'an HTML page', page, 'Unexpected response from MacOS MCP'] as const,
+			[method, 'a broken event', badEvent, 'Unexpected response from MacOS MCP'] as const,
+			[method, 'a fetch error', fail, 'MacOS MCP is unreachable'] as const,
+		]),
+		['initialize', 'a reply without result', json(NO_RESULT), 'MacOS MCP initialize failed'],
+	] as const)(
+		'%s, %s: an extra Mac answers a fixed message',
+		async (method, _case, reply, message) => {
+			failOn(method, reply)
+			const { mac, json, text } = await callExtra()
+			expect(json).toEqual({ error: 'agent_offline', mac, message })
+			expect(text).not.toContain(HOST)
+			expect(text).not.toContain(TOKEN)
+			for (const [url, init] of fetchSpy.mock.calls) {
+				expect(url).toBe(`https://${HOST}/mcp`)
+				expect(init?.redirect).toBe('manual')
+			}
+		},
+	)
+
+	it('an extra Mac shows its own JSON-RPC error, but not a reply that is none', async () => {
+		failOn('tools/call', json(RPC_ERROR))
+		expect((await callExtra()).json).toEqual({ error: 'remote_error', message: 'Unknown tool' })
+		failOn('tools/call', json(NO_RESULT))
+		expect((await callExtra()).json).toEqual({
+			error: 'remote_error',
+			message: 'Unexpected response from MacOS MCP',
+		})
+	})
+
+	it('the default Mac keeps its requests and messages', async () => {
+		const call = tools(JSON.stringify({ second: GOOD }))
+		const offline = (message: string) => ({ error: 'agent_offline', mac: 'default', message })
+		fetchSpy.mockImplementation(fail)
+		await call('mac_app_list') // drops the session an earlier test left
+
+		for (const method of both) {
+			failOn(method, fail)
+			expect((await call('mac_app_list')).json).toEqual(offline(LEAK))
+			failOn(method, page)
+			expect((await call('mac_app_list')).json).toEqual(
+				offline(`Unexpected response from MacOS MCP: ${PAGE}`),
+			)
+			failOn(method, badEvent)
+			expect((await call('mac_app_list')).json.message).toContain('is not valid JSON')
+		}
+		failOn('initialize', json(NO_RESULT))
+		expect((await call('mac_app_list')).json).toEqual(
+			offline(`MacOS MCP initialize failed: ${JSON.stringify(NO_RESULT)}`),
+		)
+		failOn('tools/call', json(NO_RESULT))
+		expect((await call('mac_app_list')).json).toEqual({
+			error: 'remote_error',
+			message: JSON.stringify(NO_RESULT),
+		})
+		for (const [, init] of fetchSpy.mock.calls) {
+			expect(Object.keys(init ?? {})).toEqual(['method', 'headers', 'body'])
+		}
+	})
+})

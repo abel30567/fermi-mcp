@@ -5,11 +5,25 @@ import type { FermiMCP } from '../index.ts'
 const DEFAULT_MAC = 'default'
 const MAC_NAME = /^[a-z][a-z0-9-]{0,31}$/
 const HEALTH_TIMEOUT_MS = 3000
+const UNEXPECTED_REPLY = 'Unexpected response from MacOS MCP'
 
 interface Mac {
 	name: string
 	url?: string
 	token?: string
+}
+
+/**
+ * A failed request to a Mac. `message` may quote the error or the reply, so only the
+ * default Mac shows it; `fixed` never does.
+ */
+class MacError extends Error {
+	constructor(
+		readonly fixed: string,
+		message = fixed,
+	) {
+		super(message)
+	}
 }
 
 type ToolContent = { content: Array<{ type: 'text'; text: string }> }
@@ -88,6 +102,22 @@ function macTarget(args: Record<string, unknown>, env: Env): ToolTarget {
 	return { name }
 }
 
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err))
+
+/** The agent_offline answer. For an extra Mac it holds no raw error text or reply body. */
+function agentOffline(mac: Mac, err: unknown): ToolContent {
+	const fixed = err instanceof MacError ? err.fixed : UNEXPECTED_REPLY
+	const message = mac.name === DEFAULT_MAC ? errorText(err) : fixed
+	return {
+		content: [
+			{
+				type: 'text' as const,
+				text: JSON.stringify({ error: 'agent_offline', mac: mac.name, message }),
+			},
+		],
+	}
+}
+
 async function mcpRequest(
 	mac: Mac,
 	method: string,
@@ -111,13 +141,17 @@ async function mcpRequest(
 		method: 'POST',
 		headers,
 		body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+		// Following a redirect could take the token of an extra Mac to another host.
+		...(mac.name !== DEFAULT_MAC && { redirect: 'manual' as const }),
+	}).catch((err) => {
+		throw new MacError('MacOS MCP is unreachable', errorText(err))
 	})
 
 	if (res.status === 401) {
 		const secret = mac.name === DEFAULT_MAC ? 'MACOS_MCP_TOKEN' : 'MACOS_MCP_EXTRA_MACS'
-		throw new Error(`MacOS MCP auth failed — check ${secret}`)
+		throw new MacError(`MacOS MCP auth failed — check ${secret}`)
 	}
-	if (!res.ok) throw new Error(`MacOS MCP returned ${res.status}`)
+	if (!res.ok) throw new MacError(`MacOS MCP returned ${res.status}`)
 
 	const newSessionId = res.headers.get('mcp-session-id') ?? sessionId
 	const raw = await res.text()
@@ -126,7 +160,7 @@ async function mcpRequest(
 		try {
 			return { data: JSON.parse(raw), sessionId: newSessionId }
 		} catch {
-			throw new Error(`Unexpected response from MacOS MCP: ${raw.slice(0, 200)}`)
+			throw new MacError(UNEXPECTED_REPLY, `${UNEXPECTED_REPLY}: ${raw.slice(0, 200)}`)
 		}
 	}
 
@@ -151,11 +185,14 @@ async function getSessionId(mac: Mac): Promise<string> {
 		1,
 	)
 
-	if (!sessionId) throw new Error('MacOS MCP did not return session ID')
+	if (!sessionId) throw new MacError('MacOS MCP did not return session ID')
 
 	// biome-ignore lint/suspicious/noExplicitAny: JSON-RPC dynamic response
 	if (!(data as any).result?.capabilities) {
-		throw new Error(`MacOS MCP initialize failed: ${JSON.stringify(data)}`)
+		throw new MacError(
+			'MacOS MCP initialize failed',
+			`MacOS MCP initialize failed: ${JSON.stringify(data)}`,
+		)
 	}
 
 	await mcpRequest(mac, 'notifications/initialized', {}, 0, sessionId).catch(() => {})
@@ -177,18 +214,7 @@ export async function callRemoteTool(
 	try {
 		sessionId = await getSessionId(mac)
 	} catch (err) {
-		return {
-			content: [
-				{
-					type: 'text' as const,
-					text: JSON.stringify({
-						error: 'agent_offline',
-						mac: mac.name,
-						message: err instanceof Error ? err.message : String(err),
-					}),
-				},
-			],
-		}
+		return agentOffline(mac, err)
 	}
 
 	try {
@@ -205,13 +231,14 @@ export async function callRemoteTool(
 		if (!result) {
 			// biome-ignore lint/suspicious/noExplicitAny: JSON-RPC error response
 			const error = (data as any).error
+			const body = mac.name === DEFAULT_MAC ? JSON.stringify(data) : UNEXPECTED_REPLY
 			return {
 				content: [
 					{
 						type: 'text' as const,
 						text: JSON.stringify({
 							error: 'remote_error',
-							message: error?.message ?? JSON.stringify(data),
+							message: error?.message ?? body,
 						}),
 					},
 				],
@@ -237,18 +264,7 @@ export async function callRemoteTool(
 		return { content }
 	} catch (err) {
 		cachedSessionIds.delete(mac.name)
-		return {
-			content: [
-				{
-					type: 'text' as const,
-					text: JSON.stringify({
-						error: 'agent_offline',
-						mac: mac.name,
-						message: err instanceof Error ? err.message : String(err),
-					}),
-				},
-			],
-		}
+		return agentOffline(mac, err)
 	}
 }
 
