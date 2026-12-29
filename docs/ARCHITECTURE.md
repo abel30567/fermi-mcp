@@ -351,11 +351,15 @@ Backed by Cloudflare Browser Rendering (`MYBROWSER`, Puppeteer).
 A separate MCP server running on a Mac, reached over a Cloudflare Tunnel. The Worker
 proxies to it via `MACOS_MCP_URL` + `MACOS_MCP_TOKEN`.
 
-- These 25 `mac_*` tools are **registered only if `MACOS_MCP_URL` is set**. With no
+- These 27 `mac_*` tools are **registered only if `MACOS_MCP_URL` is set**. With no
   Mac configured, they simply don't appear.
 - The bridge handles the MCP handshake (initialize + session id, cached) and forwards
   `tools/call`. If the Mac is unreachable, tools return `{error: "agent_offline"}`
   rather than throwing.
+- `MACOS_MCP_EXTRA_MACS` adds more Macs, selected by the `mac` argument; `mac_list` shows
+  them. The remote session is cached per Mac. The target is resolved before the approval
+  gate (`target` in `defineTool`), so an unknown, unconfigured or wrong Mac mints no
+  approval, sends nothing and never falls back to another Mac.
 - Tools cover: shell / AppleScript / JXA, file ops, a real (non-headless) Chrome with
   stealth, screenshot + Vision-framework OCR, clipboard, native keystroke/click, app
   control, and notifications. The shell/script/input tools are `risk: high`.

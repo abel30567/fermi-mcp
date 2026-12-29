@@ -3,6 +3,7 @@
 // offline) unless a test installs a handler with setMacBridge(). The handler
 // lives on globalThis because setup.ts registers its interceptor once per test
 // file, and the first one registered answers for every later file.
+// The extra Mac "second" (https://second-mac.example.com) works the same way.
 
 export interface MacRequest {
 	path: string
@@ -19,19 +20,24 @@ export interface MacReply {
 
 type Handler = (req: MacRequest) => MacReply
 
-const slot = globalThis as { __fermiMacBridge?: Handler }
+type MacName = 'default' | 'second'
 
-export function setMacBridge(handler: Handler | undefined): void {
-	slot.__fermiMacBridge = handler
+const slot = globalThis as { __fermiMacBridges?: Partial<Record<MacName, Handler>> }
+
+export function setMacBridge(handler: Handler | undefined, mac: MacName = 'default'): void {
+	slot.__fermiMacBridges = { ...slot.__fermiMacBridges, [mac]: handler }
 }
 
-export function macBridgeReply(opts: {
-	path: string
-	method: string
-	headers?: unknown
-	body?: unknown
-}): MacReply {
-	const handler = slot.__fermiMacBridge
+export function macBridgeReply(
+	opts: {
+		path: string
+		method: string
+		headers?: unknown
+		body?: unknown
+	},
+	mac: MacName = 'default',
+): MacReply {
+	const handler = slot.__fermiMacBridges?.[mac]
 	if (!handler) {
 		return {
 			statusCode: 503,

@@ -14,6 +14,12 @@ export type ToolScope =
 
 export type RiskLevel = 'low' | 'med' | 'high'
 
+/** The machine a call is aimed at; `rejection` is the answer when the call cannot go there. */
+export interface ToolTarget {
+	name: string
+	rejection?: Record<string, unknown>
+}
+
 export interface ToolDef<T extends Record<string, z.ZodType>> {
 	name: string
 	description: string
@@ -21,6 +27,8 @@ export interface ToolDef<T extends Record<string, z.ZodType>> {
 	scope: ToolScope[]
 	risk: RiskLevel
 	mutates: boolean
+	/** Names the call's target for the approval answer and the audit row. */
+	target?: (args: Record<string, unknown>, env: Env) => ToolTarget
 	handler: (
 		args: z.infer<z.ZodObject<T>>,
 		env: Env,
@@ -58,6 +66,7 @@ export type GuardrailResult<R> =
 				| 'requires_approval'
 				| 'invalid_or_expired_token'
 				| 'blocked_by_hook'
+				| 'target_rejected'
 			details?: Record<string, unknown>
 	  }
 
@@ -69,20 +78,31 @@ export interface RunWithGuardrailsOpts<R> {
 	approvalToken?: string
 	planModeExempt?: boolean
 	approvalPolicy: ApprovalPolicy
+	target?: ToolTarget
 	handler: (args: Record<string, unknown>) => Promise<R>
 }
 
 export async function runWithGuardrails<R>(
 	opts: RunWithGuardrailsOpts<R>,
 ): Promise<GuardrailResult<R>> {
-	const { def, args, env, agentState, approvalToken, planModeExempt, approvalPolicy, handler } =
-		opts
+	const {
+		def,
+		args,
+		env,
+		agentState,
+		approvalToken,
+		planModeExempt,
+		approvalPolicy,
+		target,
+		handler,
+	} = opts
 	const argsHash = await hashArgs(args)
 
 	if (agentState?.mode === 'plan' && def.mutates && !planModeExempt) {
 		await writeAudit(env.FERMI_DB, {
 			tool: def.name,
 			args_hash: argsHash,
+			target: target?.name,
 			outcome: 'denied',
 			risk: def.risk,
 			session_id: agentState.sessionId,
@@ -92,6 +112,19 @@ export async function runWithGuardrails<R>(
 			reason: 'plan_mode_restricted',
 			details: { tool: def.name },
 		}
+	}
+
+	// Before the approval: a call that cannot reach its target must not mint a token.
+	if (target?.rejection) {
+		await writeAudit(env.FERMI_DB, {
+			tool: def.name,
+			args_hash: argsHash,
+			target: target.name,
+			outcome: 'denied',
+			risk: def.risk,
+			session_id: agentState?.sessionId,
+		})
+		return { kind: 'denied', reason: 'target_rejected', details: target.rejection }
 	}
 
 	if (def.risk === 'high' && approvalPolicy !== 'none') {
@@ -114,6 +147,7 @@ export async function runWithGuardrails<R>(
 			await writeAudit(env.FERMI_DB, {
 				tool: def.name,
 				args_hash: argsHash,
+				target: target?.name,
 				outcome: 'pending',
 				risk: def.risk,
 			})
@@ -133,6 +167,7 @@ export async function runWithGuardrails<R>(
 			await writeAudit(env.FERMI_DB, {
 				tool: def.name,
 				args_hash: argsHash,
+				target: target?.name,
 				outcome: 'denied',
 				risk: def.risk,
 			})
@@ -146,6 +181,7 @@ export async function runWithGuardrails<R>(
 		await writeAudit(env.FERMI_DB, {
 			tool: def.name,
 			args_hash: argsHash,
+			target: target?.name,
 			outcome: 'denied',
 			risk: def.risk,
 		})
@@ -163,6 +199,7 @@ export async function runWithGuardrails<R>(
 		await writeAudit(env.FERMI_DB, {
 			tool: def.name,
 			args_hash: argsHash,
+			target: target?.name,
 			outcome: 'ok',
 			risk: def.risk,
 			approved_by: def.risk === 'high' && approvalPolicy !== 'none' ? 'token' : undefined,
@@ -175,6 +212,7 @@ export async function runWithGuardrails<R>(
 		await writeAudit(env.FERMI_DB, {
 			tool: def.name,
 			args_hash: argsHash,
+			target: target?.name,
 			outcome: 'denied',
 			risk: def.risk,
 			duration_ms: Date.now() - startedAt,
@@ -211,6 +249,8 @@ export function defineTool<T extends Record<string, z.ZodType>>(agent: FermiMCP,
 		const env = agent.bindings
 		const { approval_token, ...handlerArgs } = args
 
+		const target = def.target?.(handlerArgs, env)
+
 		const result = await runWithGuardrails({
 			def: { name: def.name, scope: def.scope, risk: def.risk, mutates: def.mutates },
 			args: handlerArgs,
@@ -219,6 +259,7 @@ export function defineTool<T extends Record<string, z.ZodType>>(agent: FermiMCP,
 			approvalToken: approval_token as string | undefined,
 			planModeExempt: PLAN_MODE_EXEMPT.has(def.name),
 			approvalPolicy: def.risk === 'high' ? 'pending_token' : 'none',
+			target,
 			handler: (a) => def.handler(a as z.infer<z.ZodObject<T>>, env),
 		})
 
@@ -234,7 +275,8 @@ export function defineTool<T extends Record<string, z.ZodType>>(agent: FermiMCP,
 							token: result.token,
 							// Same value under a neutral name: some hosts mask any field called "token".
 							approval_id: result.token,
-							prompt: `Tool "${def.name}" requires approval. Re-invoke with the same arguments and approval_token set to the approval_id value to proceed.`,
+							...(target && { target: target.name }),
+							prompt: `Tool "${def.name}"${target ? ` on "${target.name}"` : ''} requires approval. Re-invoke with the same arguments and approval_token set to the approval_id value to proceed.`,
 							scope: def.scope,
 							risk: def.risk,
 						}),
@@ -268,6 +310,10 @@ export function defineTool<T extends Record<string, z.ZodType>>(agent: FermiMCP,
 							}),
 						},
 					],
+				}
+			case 'target_rejected':
+				return {
+					content: [{ type: 'text' as const, text: JSON.stringify(result.details) }],
 				}
 			case 'blocked_by_hook':
 				return {

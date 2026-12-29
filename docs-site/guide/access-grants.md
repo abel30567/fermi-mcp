@@ -12,6 +12,7 @@ Every tier of Fermi is a trust decision. This page enumerates exactly what each 
 | `FERMI_OWNER_SECRET` (+ TOTP) | Worker | Worker secret | OAuth consent gate | attacker can authorize new MCP clients |
 | `ANTHROPIC_API_KEY` | Worker | Worker secret | channel inference only | API spend |
 | `MACOS_MCP_TOKEN` | Worker + MacOSMCP | Worker secret; Mac config | Tier 3 `mac_*` tools | remote shell on your Mac (approval-gated at the tool layer) |
+| `MACOS_MCP_EXTRA_MACS` | Worker | Worker secret (JSON, one token per extra Mac) | Tier 3 `mac_*` tools with `mac` | remote shell on every Mac it lists (same approval gate) |
 | AWS keys (EC2 scope) | Worker | Fermi secrets store, host-allowlisted to `*.amazonaws.com` | Tier 4 launch/terminate | EC2 spend + instances in one region |
 | `CLAUDE_CODE_OAUTH_TOKEN` | Worker → each box | Fermi secrets store; injected into box env at provision | box inference on your subscription | your Claude subscription usage |
 | `GITHUB_TOKEN` | Worker → boxes needing repo work | Fermi secrets store | agent pushes/PRs | your repos, to the token's scope |

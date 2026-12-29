@@ -22,7 +22,7 @@ Core utilities and data stores used across the worker.
 ## Utilities
 
 - **tool.ts** — `defineTool()` wrapper: scope, risk level, audit logging, approval gate
-- **audit.ts** — D1 audit log: tool name, args hash, duration, success, session_id
+- **audit.ts** — D1 audit log: tool name, args hash, duration, success, session_id, target (the Mac of a `mac_*` call)
 - **budget.ts** — KV daily token budget tracking
 - **embeddings.ts** — Workers AI embedding generation
 - **rrf.ts** — Reciprocal Rank Fusion: merges FTS5 + Vectorize results

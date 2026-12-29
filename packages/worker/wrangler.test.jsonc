@@ -46,6 +46,8 @@
 		"MACOS_MCP_URL": "http://mac.test",
 		// Fake credentials so mac_* and team_spawn reach their (fetchMock-ed) APIs.
 		"MACOS_MCP_TOKEN": "mac-contract-token",
+		// "second" is a usable extra Mac, "broken" has no token (test/contract/macos-multi.test.ts).
+		"MACOS_MCP_EXTRA_MACS": "{\"second\":{\"url\":\"https://second-mac.example.com\",\"token\":\"second-contract-token\"},\"broken\":{\"url\":\"https://broken-mac.example.com\"}}",
 		"ANTHROPIC_API_KEY": "sk-ant-contract-token",
 		// Fake bot tokens so channel_send/channel_read reach their (fetchMock-ed) APIs.
 		"TELEGRAM_BOT_TOKEN": "tg-contract-token",

@@ -1760,6 +1760,10 @@
 				"name": {
 					"type": "string",
 					"description": "Application name"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -1776,9 +1780,15 @@
 		"name": "mac_app_list",
 		"descriptionSha256": "c58caaa034720372f5bfe4a455e85d162a67a3fc2fd18eeb9e27a4ce16e1cc02",
 		"inputSchema": {
-			"$schema": "http://json-schema.org/draft-07/schema#",
 			"type": "object",
-			"properties": {}
+			"properties": {
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
+				}
+			},
+			"additionalProperties": false,
+			"$schema": "http://json-schema.org/draft-07/schema#"
 		},
 		"risk": "low",
 		"mutates": false,
@@ -1797,6 +1807,10 @@
 				"timeout_ms": {
 					"type": "number",
 					"description": "Timeout in ms"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				},
 				"approval_token": {
 					"type": "string",
@@ -1832,6 +1846,10 @@
 					"minItems": 1,
 					"description": "Array of actions to execute sequentially"
 				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
+				},
 				"approval_token": {
 					"type": "string",
 					"description": "Approval token for high-risk tool execution"
@@ -1857,6 +1875,10 @@
 				"session_id": {
 					"type": "string",
 					"description": "Browser session ID to close"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -1887,6 +1909,10 @@
 					"type": "string",
 					"description": "Proxy URL"
 				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
+				},
 				"approval_token": {
 					"type": "string",
 					"description": "Approval token for high-risk tool execution"
@@ -1903,9 +1929,15 @@
 		"name": "mac_browser_list",
 		"descriptionSha256": "58cbe1a103a654e9c8d0ea4dbf973c375c22c6431f6b427ffaca1f6f35de6df0",
 		"inputSchema": {
-			"$schema": "http://json-schema.org/draft-07/schema#",
 			"type": "object",
-			"properties": {}
+			"properties": {
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
+				}
+			},
+			"additionalProperties": false,
+			"$schema": "http://json-schema.org/draft-07/schema#"
 		},
 		"risk": "low",
 		"mutates": false,
@@ -1924,6 +1956,10 @@
 				"url": {
 					"type": "string",
 					"description": "URL to open"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -1968,6 +2004,10 @@
 					"type": "boolean",
 					"description": "Glide the pointer with easing before clicking"
 				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
+				},
 				"approval_token": {
 					"type": "string",
 					"description": "Approval token for high-risk tool execution"
@@ -1997,6 +2037,10 @@
 						"image"
 					],
 					"description": "Format (default: text)"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"additionalProperties": false,
@@ -2015,6 +2059,10 @@
 				"text": {
 					"type": "string",
 					"description": "Text to copy to clipboard"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2036,6 +2084,10 @@
 				"path": {
 					"type": "string",
 					"description": "Absolute path to delete"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2057,6 +2109,10 @@
 				"path": {
 					"type": "string",
 					"description": "Absolute path"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2082,6 +2138,10 @@
 				"recursive": {
 					"type": "boolean",
 					"description": "List recursively"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2107,6 +2167,10 @@
 				"destination": {
 					"type": "string",
 					"description": "Destination path"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2137,6 +2201,10 @@
 						"base64"
 					],
 					"description": "Encoding (default: utf8)"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2162,6 +2230,10 @@
 				"path": {
 					"type": "string",
 					"description": "Limit search to this directory"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2191,6 +2263,10 @@
 				"append": {
 					"type": "boolean",
 					"description": "Append instead of overwrite"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2217,6 +2293,10 @@
 				"timeout_ms": {
 					"type": "number",
 					"description": "Timeout in ms"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				},
 				"approval_token": {
 					"type": "string",
@@ -2258,6 +2338,10 @@
 					"type": "boolean",
 					"description": "Type with randomized human-like delays"
 				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
+				},
 				"approval_token": {
 					"type": "string",
 					"description": "Approval token for high-risk tool execution"
@@ -2271,6 +2355,18 @@
 		},
 		"risk": "high",
 		"mutates": true,
+		"box": false
+	},
+	{
+		"name": "mac_list",
+		"descriptionSha256": "5d59133b3100166968ae3b837bfbc7252d7ebf33a05ffbd90487d100095f0a30",
+		"inputSchema": {
+			"$schema": "http://json-schema.org/draft-07/schema#",
+			"type": "object",
+			"properties": {}
+		},
+		"risk": "low",
+		"mutates": false,
 		"box": false
 	},
 	{
@@ -2290,6 +2386,10 @@
 				"sound": {
 					"type": "boolean",
 					"description": "Play sound"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2316,6 +2416,10 @@
 				"app": {
 					"type": "string",
 					"description": "App to open with"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"required": [
@@ -2337,6 +2441,10 @@
 				"region": {
 					"type": "string",
 					"description": "Region as \"x,y,width,height\""
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"additionalProperties": false,
@@ -2359,6 +2467,10 @@
 				"app": {
 					"type": "string",
 					"description": "App name to capture its window"
+				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
 				}
 			},
 			"additionalProperties": false,
@@ -2386,6 +2498,10 @@
 					"type": "number",
 					"description": "Timeout in ms (default: 30000)"
 				},
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
+				},
 				"approval_token": {
 					"type": "string",
 					"description": "Approval token for high-risk tool execution"
@@ -2405,9 +2521,15 @@
 		"name": "mac_system_info",
 		"descriptionSha256": "a6676120090bdc8e6777a2a3ab720910987f4b88efac6e27e98cded414b47884",
 		"inputSchema": {
-			"$schema": "http://json-schema.org/draft-07/schema#",
 			"type": "object",
-			"properties": {}
+			"properties": {
+				"mac": {
+					"type": "string",
+					"description": "Mac to use, by its mac_list name"
+				}
+			},
+			"additionalProperties": false,
+			"$schema": "http://json-schema.org/draft-07/schema#"
 		},
 		"risk": "low",
 		"mutates": false,

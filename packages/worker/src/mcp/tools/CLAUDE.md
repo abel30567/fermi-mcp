@@ -21,5 +21,5 @@ Each file implements one or more MCP tools:
 | oauth.ts | oauth_register_client, oauth_get_client, oauth_list_clients, oauth_delete_client, oauth_authorize_url |
 | totp.ts | totp_setup |
 | meta.ts | list_capabilities, usage_stats |
-| macos-bridge.ts | Proxies 25 mac_* tools to local Mac MCP server via Cloudflare Tunnel |
+| macos-bridge.ts | mac_list; proxies 26 mac_* tools to the MCP server of the Mac their `mac` argument selects, via Cloudflare Tunnel |
 | phone.ts | phone_call_start, phone_call_status, phone_call_hangup (Twilio + GPT-Live, state in PhoneCallDO) |

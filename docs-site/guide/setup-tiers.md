@@ -26,7 +26,7 @@ Fermi is adopted in tiers. Each tier is fully useful on its own; each adds one t
 
 ## Tier 3 — + MacOSMCP (moderate)
 
-**What you get:** the Worker registers 25 `mac_*` MCP tools — shell, AppleScript/JXA, files, real stealth Chrome, screenshot + OCR, clipboard, keystrokes, app control. Now any connected host (your phone's Claude.ai included) can drive the Mac live, not just via queued tasks.
+**What you get:** the Worker registers 27 `mac_*` MCP tools — shell, AppleScript/JXA, files, real stealth Chrome, screenshot + OCR, clipboard, keystrokes, app control. Now any connected host (your phone's Claude.ai included) can drive the Mac live, not just via queued tasks.
 
 **You grant:** an inbound path to your Mac — a Cloudflare Tunnel to MacOSMCP, authenticated by `MACOS_MCP_TOKEN`. This inverts Tier 2's pull-only posture: the Worker can now *initiate* actions on your hardware.
 
