@@ -8,7 +8,8 @@ import { getSecret, updateAppSecretIfVersion } from './secrets-store.ts'
 // token. The request mirrors CLIProxyAPI v8.0.51 internal/auth/xai.
 //
 // Nothing here may log or return a token or a provider response body: failures
-// are reported as the fixed words of XaiFailure.
+// are reported as the fixed words of XaiFailure, in the log also with xAI's
+// numeric HTTP status.
 
 export const XAI_LOGIN_SECRET = 'CPA_AUTH_XAI'
 const XAI_DISCOVERY_URL = 'https://auth.x.ai/.well-known/openid-configuration'
@@ -48,7 +49,7 @@ export type XaiRenewal =
 interface LoginMark {
 	version: number
 	/** Set once xAI refused this version; it is never sent again. */
-	refused?: { notified: boolean }
+	refused?: { notified: boolean; status?: number }
 	/** No new attempt before this time. */
 	retry_at: number
 	cause: XaiFailure
@@ -95,21 +96,28 @@ class RenewalError extends Error {
 		readonly cause: XaiFailure | 'invalid_grant',
 		/** xAI clearly issued nothing, so the refresh token is still good. */
 		readonly nothingIssued = false,
+		/** HTTP status of xAI's answer, when there was one. */
+		readonly status?: number,
 	) {
 		super(cause)
 	}
 }
 
+/** What a warning says about a failure: the fixed word and the status only. */
+const logCause = (cause: string, status?: number) =>
+	status === undefined ? cause : `${cause}, status ${status}`
+
 /** The refresh token may only ever travel to x.ai over https. */
-function checkedEndpoint(raw: string): string {
+function checkedEndpoint(raw: string, status?: number): string {
 	let url: URL
 	try {
 		url = new URL(raw)
 	} catch {
-		throw new RenewalError('bad_token_endpoint')
+		throw new RenewalError('bad_token_endpoint', false, status)
 	}
 	const onXai = url.hostname === 'x.ai' || url.hostname.endsWith('.x.ai')
-	if (url.protocol !== 'https:' || !onXai) throw new RenewalError('bad_token_endpoint')
+	if (url.protocol !== 'https:' || !onXai)
+		throw new RenewalError('bad_token_endpoint', false, status)
 	return url.href
 }
 
@@ -133,8 +141,8 @@ async function tokenEndpoint(login: Login): Promise<string> {
 	const { status, body } = await providerJson(XAI_DISCOVERY_URL, {
 		headers: { Accept: 'application/json' },
 	})
-	if (status !== 200) throw new RenewalError('provider_error')
-	return checkedEndpoint(text(body.token_endpoint))
+	if (status !== 200) throw new RenewalError('provider_error', false, status)
+	return checkedEndpoint(text(body.token_endpoint), status)
 }
 
 /** Spend the refresh token once and return the login that replaces `login`. */
@@ -158,12 +166,12 @@ async function requestRenewal(
 	})
 	if (status !== 200) {
 		const refused = status < 500 && body.error === 'invalid_grant'
-		if (refused) throw new RenewalError('invalid_grant')
+		if (refused) throw new RenewalError('invalid_grant', false, status)
 		// A 5xx may follow a spent token (a 504, say); a redirect or a 4xx does not.
-		throw new RenewalError('provider_error', status >= 300 && status < 500)
+		throw new RenewalError('provider_error', status >= 300 && status < 500, status)
 	}
 	const accessToken = text(body.access_token)
-	if (!accessToken) throw new RenewalError('bad_provider_answer')
+	if (!accessToken) throw new RenewalError('bad_provider_answer', false, status)
 
 	const rfc3339 = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z')
 	const life = typeof body.expires_in === 'number' && body.expires_in > 0 ? body.expires_in : null
@@ -229,7 +237,10 @@ export async function renewXaiLogin(env: Env, storage: DurableObjectStorage): Pr
 	const mark = await storage.get<LoginMark>(MARK_KEY)
 	if (mark?.version === version) {
 		if (mark.refused) return refuse(env, storage, mark)
-		if (Date.now() < mark.retry_at) return { state: 'failed', cause: mark.cause }
+		if (Date.now() < mark.retry_at) {
+			console.warn(`xai login: not asked again yet (${mark.cause})`)
+			return { state: 'failed', cause: mark.cause }
+		}
 	}
 
 	const setMark = (cause: XaiFailure, retryAt: number) =>
@@ -261,11 +272,11 @@ export async function renewXaiLogin(env: Env, storage: DurableObjectStorage): Pr
 				version: current?.metadata.updated_at ?? version,
 				cause: 'provider_error',
 				retry_at: 0,
-				refused: { notified: false },
+				refused: { notified: false, status: err.status },
 			})
 		}
 		await setMark(err.cause, sent && !err.nothingIssued ? afterAccessEnds : soon)
-		console.warn(`xai login: renewal failed (${err.cause})`)
+		console.warn(`xai login: renewal failed (${logCause(err.cause, err.status)})`)
 		return { state: 'failed', cause: err.cause }
 	}
 	const { encrypted, iv } = await encryptSecret(JSON.stringify(renewed), env)
@@ -305,14 +316,18 @@ async function refuse(
 ): Promise<XaiRenewal> {
 	await storage.put(MARK_KEY, mark)
 	if (!mark.refused?.notified) {
-		console.warn('xai login: refused by xAI (invalid_grant), a new sign-in is needed')
+		const cause = logCause('invalid_grant', mark.refused?.status)
+		console.warn(`xai login: refused by xAI (${cause}), a new sign-in is needed`)
 		try {
 			// No underscores: Telegram drops messages with unbalanced Markdown.
 			await sendOwnerNotice(
 				env,
 				'Fermi: xAI refused the stored grok login. Grok agents cannot start until you sign in to xAI again and store the new login.',
 			)
-			await storage.put<LoginMark>(MARK_KEY, { ...mark, refused: { notified: true } })
+			await storage.put<LoginMark>(MARK_KEY, {
+				...mark,
+				refused: { ...mark.refused, notified: true },
+			})
 		} catch {
 			console.warn('xai login: the notice about the refused login could not be sent')
 		}

@@ -114,6 +114,35 @@ export async function completeTask(
 	return { ok: true }
 }
 
+/**
+ * Put a completed note on an agent's events queue, in the row shape a box's
+ * own progress notes end up with, unless that queue already holds the same
+ * note. One statement, so repeats at the same moment still leave one row.
+ */
+export async function addAgentNoteOnce(
+	db: D1Database,
+	input: { agentId: string; boxId: string; note: string },
+): Promise<void> {
+	const now = Date.now()
+	await db
+		.prepare(
+			`INSERT INTO tasks (id, channel, sender, chat_id, payload, status, result, created_at,
+			   claimed_at, completed_at, queue, claimed_by, lease_expires_at)
+			 SELECT ?1, 'cloud', ?2, 'cloud', ?3, 'done', 'noted', ?4, ?4, ?4, ?5, ?6, ?7
+			  WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE queue = ?5 AND payload = ?3)`,
+		)
+		.bind(
+			crypto.randomUUID(),
+			`box:${input.boxId}`,
+			input.note,
+			now,
+			`agent:${input.agentId}:events`,
+			input.boxId,
+			now + DEFAULT_STALE_MS,
+		)
+		.run()
+}
+
 export async function hasOpenTaskFromSender(db: D1Database, sender: string): Promise<boolean> {
 	const row = await db
 		.prepare("SELECT 1 AS x FROM tasks WHERE sender = ?1 AND status = 'pending' LIMIT 1")
