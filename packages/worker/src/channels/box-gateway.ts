@@ -12,6 +12,7 @@ import {
 import { harnessKey, harnessPinFromConfig } from '../lib/harness-pin.ts'
 import { getSecret, updateAppSecretIfVersion } from '../lib/secrets-store.ts'
 import {
+	addAgentNoteOnce,
 	claimTasks,
 	completeTask,
 	countPendingTasks,
@@ -337,7 +338,19 @@ export async function handleBoxInferenceAuth(request: Request, env: Env): Promis
 	}
 	if (agent.route === 'grok') {
 		const login = await grokLoginForAgent(env, agent, values[XAI_LOGIN_SECRET])
-		if (!login.ok) return Response.json(login.body, { status: login.status })
+		if (!login.ok) {
+			// The box repeats this call; the note must never change what it hears.
+			try {
+				await addAgentNoteOnce(env.FERMI_DB, {
+					agentId: agent.id,
+					boxId: box.box_id,
+					note: login.body.error,
+				})
+			} catch {
+				console.warn('xai login: the note for the agent could not be written')
+			}
+			return Response.json(login.body, { status: login.status })
+		}
 		values[XAI_LOGIN_SECRET] = login.value
 	}
 	return Response.json({ ok: true, route: agent.route, secrets: values, versions })
@@ -345,16 +358,17 @@ export async function handleBoxInferenceAuth(request: Request, env: Env): Promis
 
 /**
  * The stored xAI login with access that outlasts the agent, renewed first if
- * needed, and without the refresh token (#122). The box runner writes only
- * `error` to the box's own log, so that names the cause; the agent record does
- * not get it.
+ * needed, and without the refresh token (#122). `error` names the cause: the box
+ * runner writes only that to the box's own log, and the caller puts it on the
+ * agent's events queue (#124).
  */
 async function grokLoginForAgent(
 	env: Env,
 	agent: CloudAgentRow,
 	stored: string,
 ): Promise<
-	{ ok: true; value: string } | { ok: false; status: number; body: Record<string, unknown> }
+	| { ok: true; value: string }
+	| { ok: false; status: number; body: { ok: false; error: string; detail: string } }
 > {
 	const config = await getFleetConfig(env)
 	let value = stored

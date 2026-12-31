@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sha256Hex } from '../../src/channels/box-gateway.ts'
 import { createCloudAgent, registerBox } from '../../src/lib/fleet-store.ts'
 import { getSecret, putSecret } from '../../src/lib/secrets-store.ts'
+import type { TaskRow } from '../../src/lib/task-store.ts'
 
 // The server renews the stored grok login itself, once at a time, and boxes get
 // access they cannot renew (#122). Every login below is made up.
@@ -141,6 +142,26 @@ const failStores = () =>
 		.run()
 const healStores = () => db.prepare('DROP TRIGGER IF EXISTS fail_login_store').run()
 
+const failNotes = () =>
+	db
+		.prepare(
+			"CREATE TRIGGER fail_login_note BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'fake-db down'); END",
+		)
+		.run()
+const healNotes = () => db.prepare('DROP TRIGGER IF EXISTS fail_login_note').run()
+
+/** The rows on the events queue of a box's agent, oldest first. */
+const notes = async (boxId: string) =>
+	(
+		await db
+			.prepare('SELECT * FROM tasks WHERE queue = ?1 ORDER BY created_at, rowid')
+			.bind(`agent:ca_${boxId}:events`)
+			.all<TaskRow>()
+	).results
+const noteTexts = async (boxId: string) => (await notes(boxId)).map((n) => n.payload)
+
+const warnings = (about: RegExp) => logged.filter((line) => about.test(line))
+
 /** Let the pause after a failed attempt run out. */
 const endPause = () =>
 	runInDurableObject(loginObject(), async (_o, state) => {
@@ -164,7 +185,8 @@ beforeEach(async () => {
 		})
 	}
 	await healStores()
-	await db.batch(['cloud_agents', 'secrets'].map((t) => db.prepare(`DELETE FROM ${t}`)))
+	await healNotes()
+	await db.batch(['cloud_agents', 'secrets', 'tasks'].map((t) => db.prepare(`DELETE FROM ${t}`)))
 	for (const key of ['channel', 'chat_id', 'slack_channel']) {
 		await env.FERMI_KV.delete(`config:daily_brief:${key}`)
 	}
@@ -176,6 +198,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	vi.restoreAllMocks()
 	await healStores()
+	await healNotes()
 	await db.prepare('DELETE FROM cloud_agents').run()
 	await db.prepare('DELETE FROM secrets').run()
 	// Interceptors here persist; drop them so each test sees only its own.
@@ -526,4 +549,180 @@ describe('grok login renewal', () => {
 			}),
 		)
 	})
+})
+
+describe('the cause of a missing grok login (#124)', () => {
+	it('notes a 503 for the agent in the row shape of a box note', async () => {
+		await store(login(0))
+		onRenewal(() => ({ statusCode: 403 }))
+		const boxId = await seedBox()
+		expect(await ask(boxId)).toMatchObject({
+			status: 503,
+			error: 'xai_login_unavailable: provider_error',
+		})
+		await post(boxId, '/box/report', { note: 'path=runner-error' })
+
+		const [ours, theirs, ...more] = await notes(boxId)
+		expect(more).toEqual([])
+		expect(ours.payload).toBe('xai_login_unavailable: provider_error')
+		expect(theirs.payload).toBe('path=runner-error')
+		const shape = (row: TaskRow) => ({
+			...row,
+			id: typeof row.id,
+			payload: '',
+			created_at: typeof row.created_at,
+			claimed_at: typeof row.claimed_at,
+			completed_at: typeof row.completed_at,
+			lease_expires_at: typeof row.lease_expires_at,
+		})
+		expect(shape(ours)).toEqual(shape(theirs))
+		expect(ours).toMatchObject({ status: 'done', result: 'noted' })
+	})
+
+	it('notes a 409 for each refused agent', async () => {
+		await store(login(0))
+		await onNotice()
+		onRenewal(() => ({ statusCode: 400, data: { error: 'invalid_grant' } }))
+		for (const boxId of [await seedBox(), await seedBox()]) {
+			expect((await ask(boxId)).status).toBe(409)
+			expect((await ask(boxId)).status).toBe(409)
+			expect(await noteTexts(boxId)).toEqual(['xai_login_refused: invalid_grant'])
+		}
+		expect(warnings(/refused by xAI/)).toEqual([
+			'xai login: refused by xAI (invalid_grant, status 400), a new sign-in is needed',
+		])
+	})
+
+	it('writes a repeated note once and a different cause as a second one', async () => {
+		await store(login(0))
+		onRenewal(() => ({ statusCode: 403 }))
+		const boxId = await seedBox()
+		for (let i = 0; i < 3; i++) expect((await ask(boxId)).status).toBe(503)
+		await Promise.all(Array.from({ length: 5 }, () => ask(boxId)))
+		expect(await noteTexts(boxId)).toEqual(['xai_login_unavailable: provider_error'])
+
+		await store(login(0, { refresh_token: undefined }))
+		for (let i = 0; i < 2; i++) expect((await ask(boxId)).status).toBe(503)
+		expect(await noteTexts(boxId)).toEqual([
+			'xai_login_unavailable: provider_error',
+			'xai_login_unavailable: no_refresh_token',
+		])
+	})
+
+	it('looks earlier notes up by the queue index', async () => {
+		await store(login(0))
+		onRenewal(() => ({ statusCode: 403 }))
+		const boxId = await seedBox()
+		const prepare = vi.spyOn(Object.getPrototypeOf(db), 'prepare')
+		await ask(boxId)
+		const statements = prepare.mock.calls.map(([sql]) => String(sql))
+		prepare.mockRestore()
+		const written = statements.filter((sql) => /INSERT INTO tasks/.test(sql))
+		expect(written).toHaveLength(1)
+		const { results } = await db
+			.prepare(`EXPLAIN QUERY PLAN ${written[0]}`)
+			.bind(...Array(7).fill('x'))
+			.all<{ detail: string }>()
+		const plan = results.map((r) => r.detail).join('\n')
+		expect(plan).toMatch(/SEARCH tasks USING INDEX tasks_queue_status_created \(queue=\?\)/)
+		expect(plan).not.toMatch(/SCAN tasks/)
+	})
+
+	it('answers the box the same when the note cannot be written', async () => {
+		await store(login(0))
+		onRenewal(() => ({ statusCode: 403 }))
+		const boxId = await seedBox()
+		const before = await ask(boxId)
+		await db.prepare('DELETE FROM tasks').run()
+		await failNotes()
+		expect(await ask(boxId)).toEqual(before)
+		expect(before).toMatchObject({
+			status: 503,
+			raw: JSON.stringify({
+				ok: false,
+				error: 'xai_login_unavailable: provider_error',
+				detail: 'the stored grok access ends before this agent does and was not renewed',
+			}),
+		})
+		expect(await notes(boxId)).toEqual([])
+		expect(warnings(/note/)).toEqual(['xai login: the note for the agent could not be written'])
+	})
+
+	it.each([
+		[403, {}, 'provider_error, status 403'],
+		[502, {}, 'provider_error, status 502'],
+		[200, {}, 'bad_provider_answer, status 200'],
+	])('names the status of a %i in the warning', async (statusCode, data, cause) => {
+		await store(login(0))
+		onRenewal(() => ({ statusCode, data }))
+		await ask(await seedBox())
+		expect(warnings(/^xai login/)).toEqual([`xai login: renewal failed (${cause})`])
+	})
+
+	it('names the status of a failed discovery', async () => {
+		await store(login(0, { token_endpoint: undefined }))
+		fetchMock
+			.get('https://auth.x.ai')
+			.intercept({ path: '/.well-known/openid-configuration' })
+			.reply(404, '{}')
+		await ask(await seedBox())
+		expect(warnings(/^xai login/)).toEqual([
+			'xai login: renewal failed (provider_error, status 404)',
+		])
+	})
+
+	it.each(['timeout', 'network_error'])('a %s has no status; the pause names it', async (cause) => {
+		await store(login(HOUR))
+		if (cause === 'timeout') {
+			const real = AbortSignal.timeout.bind(AbortSignal)
+			vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => real(50))
+			onRenewal(() => ({ statusCode: 200, data: answer() }), 500)
+		} else {
+			fetchMock
+				.get('https://auth.x.ai')
+				.intercept({ path: '/oauth2/token', method: 'POST' })
+				.replyWithError(new Error('fake-refresh-old: connection reset'))
+		}
+		const boxId = await seedBox()
+		await ask(boxId)
+		await ask(boxId)
+		expect(warnings(/^xai login/)).toEqual([
+			`xai login: renewal failed (${cause})`,
+			`xai login: not asked again yet (${cause})`,
+		])
+	})
+
+	it('warns once for each call answered from the pause', async () => {
+		await store(login(0))
+		const seen = onRenewal(() => ({ statusCode: 403 }))
+		const boxId = await seedBox()
+		await ask(boxId)
+		expect(warnings(/not asked again/)).toEqual([])
+		await ask(boxId)
+		expect(warnings(/not asked again/)).toEqual(['xai login: not asked again yet (provider_error)'])
+		expect(seen).toHaveLength(1)
+	})
+
+	it.each([
+		[403, 'MARKER-7c1', 'xai_login_unavailable: provider_error', 'provider_error, status 403'],
+		[400, 'invalid_grant', 'xai_login_refused: invalid_grant', 'invalid_grant, status 400'],
+	])(
+		'nothing of a %i answer body reaches the log or the note',
+		async (statusCode, error, note, cause) => {
+			await store(login(0))
+			await onNotice()
+			onRenewal(() => ({
+				statusCode,
+				data: { error, error_description: 'MARKER-7c1', access_token: 'MARKER-7c1' },
+			}))
+			const boxId = await seedBox()
+			const answers = [await ask(boxId), await ask(boxId)]
+			expect(await noteTexts(boxId)).toEqual([note])
+			expect(logged.join('\n')).toContain(`(${cause})`)
+			const mark = await runInDurableObject(loginObject(), (_o, state) =>
+				state.storage.get('xai_login_mark'),
+			)
+			expect(JSON.stringify([logged, await notes(boxId), answers, mark])).not.toContain('MARKER')
+		},
+	)
 })
