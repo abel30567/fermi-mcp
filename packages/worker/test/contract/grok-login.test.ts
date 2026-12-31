@@ -659,15 +659,18 @@ describe('the cause of a missing grok login (#124)', () => {
 		expect(warnings(/^xai login/)).toEqual([`xai login: renewal failed (${cause})`])
 	})
 
-	it('names the status of a failed discovery', async () => {
+	it.each([
+		[404, 'provider_error'],
+		[200, 'bad_token_endpoint'],
+	])('names the status of a failed discovery (%i)', async (status, cause) => {
 		await store(login(0, { token_endpoint: undefined }))
 		fetchMock
 			.get('https://auth.x.ai')
 			.intercept({ path: '/.well-known/openid-configuration' })
-			.reply(404, '{}')
+			.reply(status, '{}')
 		await ask(await seedBox())
 		expect(warnings(/^xai login/)).toEqual([
-			'xai login: renewal failed (provider_error, status 404)',
+			`xai login: renewal failed (${cause}, status ${status})`,
 		])
 	})
 

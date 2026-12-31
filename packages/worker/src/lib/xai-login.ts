@@ -108,15 +108,16 @@ const logCause = (cause: string, status?: number) =>
 	status === undefined ? cause : `${cause}, status ${status}`
 
 /** The refresh token may only ever travel to x.ai over https. */
-function checkedEndpoint(raw: string): string {
+function checkedEndpoint(raw: string, status?: number): string {
 	let url: URL
 	try {
 		url = new URL(raw)
 	} catch {
-		throw new RenewalError('bad_token_endpoint')
+		throw new RenewalError('bad_token_endpoint', false, status)
 	}
 	const onXai = url.hostname === 'x.ai' || url.hostname.endsWith('.x.ai')
-	if (url.protocol !== 'https:' || !onXai) throw new RenewalError('bad_token_endpoint')
+	if (url.protocol !== 'https:' || !onXai)
+		throw new RenewalError('bad_token_endpoint', false, status)
 	return url.href
 }
 
@@ -141,7 +142,7 @@ async function tokenEndpoint(login: Login): Promise<string> {
 		headers: { Accept: 'application/json' },
 	})
 	if (status !== 200) throw new RenewalError('provider_error', false, status)
-	return checkedEndpoint(text(body.token_endpoint))
+	return checkedEndpoint(text(body.token_endpoint), status)
 }
 
 /** Spend the refresh token once and return the login that replaces `login`. */
